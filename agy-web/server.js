@@ -151,11 +151,28 @@ async function readJsonBody(req) {
   }
 }
 
+function detectSystemBootTimeIso() {
+  try {
+    const stat = fs.statSync("/proc/1");
+    if (Number.isFinite(stat?.mtimeMs) && stat.mtimeMs > 0) {
+      return new Date(stat.mtimeMs).toISOString();
+    }
+  } catch {
+    // Non-Linux or inaccessible /proc/1; fall back to os.uptime().
+  }
+  const uptimeSec = os.uptime();
+  if (Number.isFinite(uptimeSec) && uptimeSec > 0) {
+    return new Date(Date.now() - uptimeSec * 1000).toISOString();
+  }
+  return "";
+}
+
 export function startAgyWeb(options = {}) {
   const host = options.host ?? DEFAULT_HOST;
   const port = options.port ?? DEFAULT_PORT;
   const cwd = path.resolve(options.cwd || process.cwd());
   const brainRoot = options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
+  const bootTimeIso = typeof options.bootTimeIso === "string" ? options.bootTimeIso : "";
   const extraRoots = Array.isArray(options.extraRoots) ? options.extraRoots : [];
   const restrictToRoots = Boolean(options.restrictToRoots);
   const publicDir = options.publicDir || path.join(import.meta.dir, "public");
@@ -204,7 +221,7 @@ export function startAgyWeb(options = {}) {
 
   function pollSessionActivity(sessionId, { force = false } = {}) {
     if (!sessionId) return null;
-    const activity = readSessionActivity(brainRoot, sessionId);
+    const activity = readSessionActivity(brainRoot, sessionId, { bootTimeIso });
     const sig = activitySignature(activity);
     const prev = activityCache.get(sessionId);
     if (force || !prev || prev.sig !== sig) {
@@ -313,7 +330,7 @@ export function startAgyWeb(options = {}) {
             req,
             url,
             bridge,
-            { cwd, brainRoot, extraRoots, restrictToRoots },
+            { cwd, brainRoot, extraRoots, restrictToRoots, bootTimeIso },
             authResult.setCookie,
           );
         } catch (err) {
@@ -406,7 +423,7 @@ export function startAgyWeb(options = {}) {
                 ws.send(JSON.stringify({ type: "session_snapshot", snapshot: bridge.snapshot(state, { limit }) }));
               }
             }
-            const activity = readSessionActivity(brainRoot, ws.data.sessionId);
+            const activity = readSessionActivity(brainRoot, ws.data.sessionId, { bootTimeIso });
             activityCache.set(ws.data.sessionId, { sig: activitySignature(activity), activity });
             ws.send(JSON.stringify({ type: "activity_update", sessionId: ws.data.sessionId, activity }));
           }
@@ -446,7 +463,7 @@ export function startAgyWeb(options = {}) {
 }
 
 async function handleApi(req, url, bridge, fileContext, setCookie) {
-  const { cwd: defaultCwd, brainRoot, extraRoots = [], restrictToRoots = false } = fileContext;
+  const { cwd: defaultCwd, brainRoot, extraRoots = [], restrictToRoots = false, bootTimeIso = "" } = fileContext;
   const { pathname } = url;
   const method = req.method;
 
@@ -590,7 +607,7 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
   if (taskDetailMatch && method === "GET") {
     const sessionId = decodeURIComponent(taskDetailMatch[1]);
     const taskId = decodeURIComponent(taskDetailMatch[2]);
-    const detail = readTaskDetail(brainRoot, sessionId, taskId);
+    const detail = readTaskDetail(brainRoot, sessionId, taskId, { bootTimeIso });
     return jsonResponse(detail, { setCookie });
   }
 
@@ -598,7 +615,7 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
   if (subagentDetailMatch && method === "GET") {
     const sessionId = decodeURIComponent(subagentDetailMatch[1]);
     const subagentId = decodeURIComponent(subagentDetailMatch[2]);
-    const detail = readSubagentDetail(brainRoot, sessionId, subagentId);
+    const detail = readSubagentDetail(brainRoot, sessionId, subagentId, { bootTimeIso });
     return jsonResponse(detail, { setCookie });
   }
 
@@ -611,7 +628,7 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
       const forceReload = url.searchParams.get("reload") === "1";
       const limit = parseLimitParam(url.searchParams.get("limit"));
       const snapshot = await bridge.loadSession(sessionId, { forceReload, limit });
-      const activity = readSessionActivity(brainRoot, sessionId);
+      const activity = readSessionActivity(brainRoot, sessionId, { bootTimeIso });
       return jsonResponse({ snapshot, activity }, { setCookie });
     }
     if (action === "messages" && method === "GET") {
@@ -621,7 +638,7 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
       return jsonResponse(page, { setCookie });
     }
     if (action === "activity" && method === "GET") {
-      const activity = readSessionActivity(brainRoot, sessionId);
+      const activity = readSessionActivity(brainRoot, sessionId, { bootTimeIso });
       return jsonResponse({ activity }, { setCookie });
     }
     if (!action && method === "DELETE") {
@@ -708,7 +725,8 @@ if (import.meta.main) {
   const restrictEnv = (process.env.AGY_WEB_RESTRICT_FILES || "").trim().toLowerCase();
   const restrictToRoots = Boolean(values["restrict-files"] || restrictEnv === "1" || restrictEnv === "true");
 
-  const instance = startAgyWeb({ host, port, cwd, agent, username, password, restrictToRoots });
+  const bootTimeIso = detectSystemBootTimeIso();
+  const instance = startAgyWeb({ host, port, cwd, agent, username, password, restrictToRoots, bootTimeIso });
   const authLabel = password ? "Basic Auth enabled" : "no auth";
   console.log(`Agy WebUI listening on http://${host}:${instance.port} (cwd=${cwd}, ${authLabel})`);
 

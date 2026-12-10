@@ -76,6 +76,42 @@ export function cleanTerminalLog(raw) {
   return cleaned.join("\n");
 }
 
+function readHeadSync(filePath, maxBytes = 1024) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  const readSize = Math.min(stat.size, maxBytes);
+  let text = "";
+  if (readSize > 0) {
+    let fd = null;
+    try {
+      fd = fs.openSync(filePath, "r");
+      const buf = Buffer.allocUnsafe(readSize);
+      const bytesRead = fs.readSync(fd, buf, 0, readSize, 0);
+      text = buf.subarray(0, bytesRead).toString("utf8");
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+  }
+  return {
+    text,
+    size: stat.size,
+    mtimeIso: stat.mtime.toISOString(),
+  };
+}
+
 function readTailSync(filePath, maxBytes) {
   let stat;
   try {
@@ -235,33 +271,85 @@ function parseBackgroundTaskContent(content, sessionId) {
   };
 }
 
-function parseTaskMessageOutcome(msg) {
+function parseSystemMessageBlocks(rawContent, fallbackTs = "") {
+  if (typeof rawContent !== "string" || !rawContent.includes("[Message]")) return [];
+  const blocks = [];
+  const cleaned = rawContent.replace(/<\/SYSTEM_MESSAGE>\s*$/i, "");
+  const parts = cleaned.split(/(?:^|\n)\[Message\]\s+/);
+  for (let i = 1; i < parts.length; i++) {
+    const chunk = parts[i].trim();
+    if (!chunk) continue;
+    const contentIdx = chunk.indexOf("content=");
+    if (contentIdx < 0) continue;
+    const meta = chunk.slice(0, contentIdx);
+    const content = chunk.slice(contentIdx + "content=".length).trim();
+    const tsMatch = meta.match(/\btimestamp=([^\s]+)/);
+    const senderMatch = meta.match(/\bsender=([^\s]+)/);
+    blocks.push({
+      timestamp: tsMatch ? tsMatch[1].trim() : fallbackTs,
+      sender: senderMatch ? senderMatch[1].trim() : "",
+      content,
+    });
+  }
+  return blocks;
+}
+
+function extractTaskShortId(rawId, sessionId) {
+  if (typeof rawId !== "string") return "";
+  const cleaned = rawId.trim().replace(/^["']|["']$/g, "");
+  if (!cleaned) return "";
+  if (cleaned.includes("/")) {
+    const [prefix, rest] = cleaned.split("/", 2);
+    if (sessionId && prefix && prefix !== sessionId) return "";
+    return rest && isSafeId(rest) ? rest : "";
+  }
+  return isSafeId(cleaned) ? cleaned : "";
+}
+
+function parseTaskMessageOutcome(msg, { isOneShotTimer = false } = {}) {
   const content = typeof msg?.content === "string" ? msg.content : "";
   const title = typeof msg?.renderDetails?.messageTitle === "string" ? msg.renderDetails.messageTitle : "";
-  const isStillRunning =
-    /still running/i.test(content) ||
-    /still running/i.test(title) ||
-    /notification timeout/i.test(content);
-  const isFinished =
-    !isStillRunning &&
-    (/finished with result:/i.test(content) ||
-      /finished\b/i.test(title) ||
-      /Command exited with code\s+-?\d+/i.test(content) ||
-      /Command failed/i.test(content) ||
-      /killed/i.test(content));
+  const outIdx = content.indexOf("Command output:");
+  const header = outIdx >= 0 ? content.slice(0, outIdx) : content.slice(0, 600);
 
-  const codeMatch = content.match(/Command exited with code\s+(-?\d+)/i);
+  const codeMatch = header.match(/Command exited with code\s+(-?\d+)/i);
   const exitCode = codeMatch ? Number(codeMatch[1]) : null;
-  const durMatch = content.match(/Duration:\s*([^\n]+)/i);
+  const durMatch = header.match(/Duration:\s*([^\n]+)/i);
   const durationText = durMatch ? durMatch[1].trim() : "";
+
+  const headerHasFinished =
+    /finished with result:/i.test(header) ||
+    /\b(?:finished|completed|failed|stopped|killed|cancelled|canceled|terminated|timed out)\b/i.test(title) ||
+    exitCode !== null ||
+    /Command failed/i.test(header) ||
+    /\b(?:task|workflow|schedule|timer)\b[^\n]*\b(?:completed|finished|succeeded|failed|errored|timed out|killed|stopped|cancelled|canceled|terminated|exited)\b/i.test(
+      header,
+    ) ||
+    /\b(?:exited with (?:code|status)\s+-?\d+|was killed|has been killed|terminated|cancelled|canceled|timed out)\b/i.test(
+      header,
+    );
+
+  const isStillRunning =
+    !headerHasFinished &&
+    (/\bstill running\b/i.test(header) ||
+      /\bstill running\b/i.test(title) ||
+      /notification timeout/i.test(header));
+
+  const isFinished = !isStillRunning && (headerHasFinished || Boolean(isOneShotTimer));
 
   let status = "running";
   if (isFinished) {
     if (exitCode !== null) {
       status = exitCode === 0 ? "completed" : "failed";
-    } else if (/failed|error/i.test(content) || /failed/i.test(title)) {
+    } else if (
+      /\b(?:failed|error|errored|timed out|timeout)\b/i.test(header) ||
+      /\b(?:failed|error|timed out)\b/i.test(title)
+    ) {
       status = "failed";
-    } else if (/killed|stopped|cancelled/i.test(content)) {
+    } else if (
+      /\b(?:killed|stopped|cancelled|canceled|terminated)\b/i.test(header) ||
+      /\b(?:killed|stopped|cancelled|canceled|terminated)\b/i.test(title)
+    ) {
       status = "stopped";
     } else {
       status = "completed";
@@ -269,7 +357,6 @@ function parseTaskMessageOutcome(msg) {
   }
 
   let outputSnippet = "";
-  const outIdx = content.indexOf("Command output:");
   if (outIdx >= 0) {
     outputSnippet = content.slice(outIdx + "Command output:".length).trim();
   } else {
@@ -283,11 +370,93 @@ function parseTaskMessageOutcome(msg) {
     status,
     exitCode,
     durationText,
-    title: title.replace(/\s+finished$/i, "").trim(),
+    title: title.replace(/\s+(?:finished|completed|failed|stopped)$/i, "").trim(),
     timestamp: msg?.timestamp || "",
     preview: lastNonEmptyLine(outputSnippet) || (exitCode !== null ? `exit ${exitCode}` : ""),
     content,
   };
+}
+
+function parseStepOutputCompletion(headText) {
+  if (typeof headText !== "string" || !headText.trim()) return null;
+  const header = headText.includes("Command output:")
+    ? headText.slice(0, headText.indexOf("Command output:"))
+    : headText.slice(0, 400);
+  const codeMatch = header.match(/Command exited with code\s+(-?\d+)/i);
+  const exitCode = codeMatch ? Number(codeMatch[1]) : null;
+  const failed = /Command failed/i.test(header);
+  if (exitCode === null && !failed) return null;
+  const durMatch = header.match(/Duration:\s*([^\n]+)/i);
+  return {
+    status: exitCode !== null ? (exitCode === 0 ? "completed" : "failed") : "failed",
+    exitCode,
+    durationText: durMatch ? durMatch[1].trim() : "",
+  };
+}
+
+function parseManageTaskStatusOutput(content) {
+  if (typeof content !== "string" || !content.trim()) return null;
+  const header = content.includes("Command output:")
+    ? content.slice(0, content.indexOf("Command output:"))
+    : content.slice(0, 500);
+  if (/\b(?:status|state)\s*:\s*running\b/i.test(header) || /\bis\s+still\s+running\b/i.test(header)) {
+    return null;
+  }
+  const codeMatch = header.match(/Command exited with code\s+(-?\d+)/i);
+  const exitCode = codeMatch ? Number(codeMatch[1]) : null;
+  if (exitCode !== null) {
+    return { status: exitCode === 0 ? "completed" : "failed", exitCode };
+  }
+  const stateMatch = header.match(
+    /\b(?:status|state)\s*:\s*(completed|finished|done|succeeded|exited|failed|error|killed|stopped|cancelled|canceled|terminated)\b/i,
+  );
+  if (stateMatch) {
+    const raw = stateMatch[1].toLowerCase();
+    if (raw === "failed" || raw === "error") return { status: "failed", exitCode: null };
+    if (raw === "killed" || raw === "stopped" || raw === "cancelled" || raw === "canceled" || raw === "terminated") {
+      return { status: "stopped", exitCode: null };
+    }
+    return { status: "completed", exitCode: null };
+  }
+  if (/\b(?:not found|does not exist|no longer running|already finished|already completed)\b/i.test(header)) {
+    return { status: "completed", exitCode: null };
+  }
+  if (/\b(?:killed|stopped|cancelled|canceled|terminated)\b/i.test(header)) {
+    return { status: "stopped", exitCode: null };
+  }
+  return null;
+}
+
+function parseManageTaskListOutput(content, sessionId) {
+  if (typeof content !== "string" || !content.trim()) return null;
+  const trimmed = content.trim();
+  if (
+    /\bno\s+(?:running|active)\s+(?:background\s+)?tasks\b/i.test(trimmed) ||
+    /\bno\s+background\s+tasks\b/i.test(trimmed) ||
+    /\b0\s+running\s+tasks\b/i.test(trimmed) ||
+    /^\[\s*\]$/.test(trimmed)
+  ) {
+    return { runningIds: new Set() };
+  }
+  if (/\b(?:error|failed|invalid)\b/i.test(trimmed.slice(0, 120))) return null;
+  // Extract explicitly listed running task IDs only when the output looks like a task listing.
+  if (!/(?:running|active|task)/i.test(trimmed)) return null;
+  const runningIds = new Set();
+  const re = new RegExp(`(?:${sessionId.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&")}/)?(task-[\\w-]+)`, "gi");
+  let m;
+  while ((m = re.exec(trimmed)) !== null) {
+    const shortId = m[1];
+    if (isSafeId(shortId)) {
+      // Only treat the task as running if its line does not mark it finished/stopped/failed.
+      const lineStart = trimmed.lastIndexOf("\n", m.index) + 1;
+      const lineEndIdx = trimmed.indexOf("\n", m.index);
+      const line = trimmed.slice(lineStart, lineEndIdx >= 0 ? lineEndIdx : trimmed.length);
+      if (!/\b(?:completed|finished|failed|stopped|killed|cancelled|canceled|exited)\b/i.test(line)) {
+        runningIds.add(shortId);
+      }
+    }
+  }
+  return { runningIds };
 }
 
 function summarizeToolCallName(tc) {
@@ -334,6 +503,8 @@ function inspectSubagentTranscript(brainRoot, subagentId) {
       hasError: false,
       sentReplyAt: "",
       lastTurnFinishedAt: "",
+      lastToolCallAt: "",
+      lastRestartAt: "",
     };
   }
 
@@ -347,6 +518,8 @@ function inspectSubagentTranscript(brainRoot, subagentId) {
   let hasError = false;
   let sentReplyAt = "";
   let lastTurnFinishedAt = "";
+  let lastToolCallAt = "";
+  let lastRestartAt = "";
   let pendingToolNames = [];
 
   for (const entry of entries) {
@@ -364,6 +537,7 @@ function inspectSubagentTranscript(brainRoot, subagentId) {
         pendingToolNames = tcs.map((tc) => summarizeToolCallName(tc));
         hasPendingTool = true;
         hasFinishedTurn = false;
+        lastToolCallAt = maxIso(lastToolCallAt, ts);
         currentActivity = pendingToolNames[pendingToolNames.length - 1] || "执行工具中…";
         if (tcs.some((tc) => tc?.name === "send_message")) {
           sentReplyAt = maxIso(sentReplyAt, ts);
@@ -402,8 +576,15 @@ function inspectSubagentTranscript(brainRoot, subagentId) {
         hasPendingTool = true;
       }
     } else if (type === "SYSTEM_MESSAGE") {
-      // Incoming message from parent revives the subagent.
-      if (typeof entry.content === "string" && entry.content.includes("[Message]")) {
+      const content = typeof entry.content === "string" ? entry.content : "";
+      if (content.includes("All your subagents and background tasks have been stopped")) {
+        lastRestartAt = maxIso(lastRestartAt, ts);
+        pendingToolNames = [];
+        hasPendingTool = false;
+        hasFinishedTurn = false;
+        currentActivity = "服务重启已中止";
+      } else if (content.includes("[Message]")) {
+        // Incoming message from parent revives the subagent.
         hasError = false;
         hasFinishedTurn = false;
         currentActivity = "收到新消息，继续处理…";
@@ -423,6 +604,8 @@ function inspectSubagentTranscript(brainRoot, subagentId) {
     hasError,
     sentReplyAt,
     lastTurnFinishedAt,
+    lastToolCallAt,
+    lastRestartAt,
   };
 }
 
@@ -435,7 +618,7 @@ function parseRoleFromMessageTitle(title) {
   return { role: "", typeName: "" };
 }
 
-export function readSessionActivity(brainRoot, sessionId) {
+export function readSessionActivity(brainRoot, sessionId, options = {}) {
   const empty = {
     sessionId,
     updatedAt: "",
@@ -445,6 +628,7 @@ export function readSessionActivity(brainRoot, sessionId) {
   };
   if (!brainRoot || !isSafeId(sessionId)) return empty;
 
+  const bootTimeIso = typeof options?.bootTimeIso === "string" ? options.bootTimeIso : "";
   const entries = readTranscriptEntries(brainRoot, sessionId);
   const messages = readSessionMessages(brainRoot, sessionId);
   if (!entries.length && !messages.length) return empty;
@@ -452,23 +636,41 @@ export function readSessionActivity(brainRoot, sessionId) {
   const tasksById = new Map();
   const subagentsById = new Map();
   const killedTasks = new Map(); // shortId -> iso
+  const manageTaskFinished = new Map(); // shortId -> { status, exitCode, ts }
+  const manageTaskListSnapshots = []; // [{ ts, runningIds: Set<string> }]
+  const transcriptMessages = []; // parsed [Message] blocks from SYSTEM_MESSAGE entries
   const killedSubagents = new Map(); // subId -> iso
   let killAllSubagentsAt = "";
   let lastRestartNoticeAt = "";
   const parentSentToSub = new Map(); // subId -> iso
 
-  let pendingCalls = [];
-  let pendingCallCursor = 0;
+  let pendingCalls = []; // [{ tc, used }]
+
+  function consumePendingCall(preferredNames = null) {
+    if (Array.isArray(preferredNames) && preferredNames.length > 0) {
+      const hit = pendingCalls.find((slot) => !slot.used && preferredNames.includes(String(slot.tc?.name || "")));
+      if (hit) {
+        hit.used = true;
+        return hit.tc;
+      }
+    }
+    const next = pendingCalls.find((slot) => !slot.used);
+    if (next) {
+      next.used = true;
+      return next.tc;
+    }
+    return null;
+  }
 
   for (const entry of entries) {
     const ts = typeof entry?.created_at === "string" ? entry.created_at : "";
     const type = entry?.type;
 
     if (type === "PLANNER_RESPONSE") {
-      pendingCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
-      pendingCallCursor = 0;
+      const rawCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      pendingCalls = rawCalls.map((tc) => ({ tc, used: false }));
 
-      for (const tc of pendingCalls) {
+      for (const tc of rawCalls) {
         const name = String(tc?.name || "");
         const args = tc?.args && typeof tc.args === "object" ? tc.args : {};
         if (name === "send_message") {
@@ -480,7 +682,7 @@ export function readSessionActivity(brainRoot, sessionId) {
           const action = String(unwrapTranscriptArg(args.Action ?? args.action ?? "") || "").toLowerCase();
           const tid = String(unwrapTranscriptArg(args.TaskId ?? args.taskId ?? "") || "").trim();
           if (action === "kill" && tid) {
-            const shortId = tid.includes("/") ? tid.split("/").pop() : tid;
+            const shortId = extractTaskShortId(tid, sessionId);
             if (shortId) killedTasks.set(shortId, maxIso(killedTasks.get(shortId), ts));
           }
         } else if (name === "manage_subagents") {
@@ -503,22 +705,30 @@ export function readSessionActivity(brainRoot, sessionId) {
     }
 
     if (type === "GENERIC") {
-      const matchedCall = pendingCallCursor < pendingCalls.length ? pendingCalls[pendingCallCursor++] : null;
-      const callName = String(matchedCall?.name || "");
-      const callArgs = matchedCall?.args && typeof matchedCall.args === "object" ? matchedCall.args : {};
       const content = typeof entry?.content === "string" ? entry.content : "";
-
       const bgTask = parseBackgroundTaskContent(content, sessionId);
       if (bgTask) {
-        const toolSummary = String(unwrapTranscriptArg(callArgs.toolSummary ?? "") || "").trim();
-        const cmdLine = String(unwrapTranscriptArg(callArgs.CommandLine ?? callArgs.command ?? "") || bgTask.description || "").trim();
+        const matchedCall = consumePendingCall(["run_command", "schedule", "run_workflow"]);
+        const callName = String(matchedCall?.name || "");
+        const callArgs = matchedCall?.args && typeof matchedCall.args === "object" ? matchedCall.args : {};
+        const toolSummary = String(unwrapTranscriptArg(callArgs.toolSummary ?? callArgs.Description ?? "") || "").trim();
+        const cmdLine = String(
+          unwrapTranscriptArg(callArgs.CommandLine ?? callArgs.command ?? callArgs.Prompt ?? "") ||
+            bgTask.description ||
+            "",
+        ).trim();
         const isDaemon = Boolean(unwrapTranscriptArg(callArgs.IsDaemon ?? false));
+        const hasDurationSec = Boolean(unwrapTranscriptArg(callArgs.DurationSeconds ?? 0));
+        const hasCron = Boolean(String(unwrapTranscriptArg(callArgs.CronExpression ?? "") || "").trim());
+        const isOneShotTimer = callName === "schedule" && hasDurationSec && !hasCron;
         const firstCmdLine = cmdLine.split("\n")[0].trim();
         const logPath = path.join(brainRoot, sessionId, ".system_generated", "tasks", `${bgTask.shortId}.log`);
         tasksById.set(bgTask.shortId, {
           id: bgTask.shortId,
           fullId: bgTask.fullId,
           stepIndex: Number.isInteger(entry.step_index) ? entry.step_index : null,
+          toolName: callName || "run_command",
+          isOneShotTimer,
           title: toolSummary || firstCmdLine || bgTask.shortId,
           command: cmdLine,
           isDaemon,
@@ -537,6 +747,9 @@ export function readSessionActivity(brainRoot, sessionId) {
 
       const createdSub = parseSubagentCreatedContent(content);
       if (createdSub) {
+        const matchedCall = consumePendingCall(["invoke_subagent"]);
+        const callName = String(matchedCall?.name || "");
+        const callArgs = matchedCall?.args && typeof matchedCall.args === "object" ? matchedCall.args : {};
         const role = String(unwrapTranscriptArg(callArgs.Role ?? callArgs.role ?? "") || "").trim();
         const typeName = String(unwrapTranscriptArg(callArgs.TypeName ?? callArgs.typeName ?? "") || "").trim();
         const model = String(unwrapTranscriptArg(callArgs.Model ?? callArgs.model ?? "") || "").trim();
@@ -558,6 +771,29 @@ export function readSessionActivity(brainRoot, sessionId) {
           messageCount: 0,
           toolCallName: callName || "invoke_subagent",
         });
+        continue;
+      }
+
+      const matchedCall = consumePendingCall();
+      const callName = String(matchedCall?.name || "");
+      const callArgs = matchedCall?.args && typeof matchedCall.args === "object" ? matchedCall.args : {};
+      if (callName === "manage_task") {
+        const action = String(unwrapTranscriptArg(callArgs.Action ?? callArgs.action ?? "") || "").toLowerCase();
+        const argTid = String(unwrapTranscriptArg(callArgs.TaskId ?? callArgs.taskId ?? "") || "").trim();
+        const shortId = extractTaskShortId(argTid, sessionId);
+        if (action === "kill" && shortId) {
+          killedTasks.set(shortId, maxIso(killedTasks.get(shortId), ts));
+        } else if (action === "status" && shortId) {
+          const parsed = parseManageTaskStatusOutput(content);
+          if (parsed) {
+            manageTaskFinished.set(shortId, { ...parsed, ts });
+          }
+        } else if (action === "list") {
+          const listed = parseManageTaskListOutput(content, sessionId);
+          if (listed) {
+            manageTaskListSnapshots.push({ ts, runningIds: listed.runningIds });
+          }
+        }
       }
       continue;
     }
@@ -566,10 +802,73 @@ export function readSessionActivity(brainRoot, sessionId) {
       if (entry.content.includes("All your subagents and background tasks have been stopped")) {
         lastRestartNoticeAt = maxIso(lastRestartNoticeAt, ts);
       }
+      for (const blk of parseSystemMessageBlocks(entry.content, ts)) {
+        transcriptMessages.push(blk);
+      }
     }
   }
 
+  function applyTaskMessage(msg) {
+    const sender = typeof msg?.sender === "string" ? msg.sender : "";
+    const msgTs = typeof msg?.timestamp === "string" ? msg.timestamp : "";
+    const content = typeof msg?.content === "string" ? msg.content : "";
+
+    let shortId = "";
+    if (sender.startsWith(`${sessionId}/`)) {
+      shortId = extractTaskShortId(sender, sessionId);
+    } else if (sender && tasksById.has(sender)) {
+      shortId = sender;
+    } else if (content) {
+      const idMatch = content.match(/Task id\s+"([^"]+)"/i);
+      if (idMatch) shortId = extractTaskShortId(idMatch[1], sessionId);
+    }
+    if (!shortId) return false;
+
+    const existing = tasksById.get(shortId);
+    const outcome = parseTaskMessageOutcome(msg, {
+      isOneShotTimer: Boolean(existing?.isOneShotTimer),
+    });
+    let task = existing;
+    if (!task) {
+      task = {
+        id: shortId,
+        fullId: sender.includes("/") ? sender : `${sessionId}/${shortId}`,
+        stepIndex: null,
+        toolName: "run_command",
+        isOneShotTimer: false,
+        title: outcome.title || shortId,
+        command: "",
+        isDaemon: false,
+        status: "running",
+        exitCode: null,
+        durationText: "",
+        startedAt: msgTs,
+        completedAt: null,
+        updatedAt: msgTs,
+        logPath: path.join(brainRoot, sessionId, ".system_generated", "tasks", `${shortId}.log`),
+        logBytes: 0,
+        preview: "",
+      };
+      tasksById.set(shortId, task);
+    }
+    if (outcome.title && (!task.title || task.title === task.id)) {
+      task.title = outcome.title;
+    }
+    task.updatedAt = maxIso(task.updatedAt, msgTs);
+    if (outcome.isFinished) {
+      task.status = outcome.status;
+      if (outcome.exitCode !== null) task.exitCode = outcome.exitCode;
+      if (outcome.durationText) task.durationText = outcome.durationText;
+      task.completedAt = msgTs || task.updatedAt;
+      if (outcome.preview) task.preview = outcome.preview;
+    } else if (outcome.preview && task.status === "running") {
+      task.preview = outcome.preview;
+    }
+    return true;
+  }
+
   // Merge message files (completions, subagent replies, server restart notices).
+  const seenSubagentMessageKeys = new Set();
   for (const msg of messages) {
     const sender = typeof msg?.sender === "string" ? msg.sender : "";
     const msgTs = typeof msg?.timestamp === "string" ? msg.timestamp : "";
@@ -580,44 +879,7 @@ export function readSessionActivity(brainRoot, sessionId) {
       continue;
     }
 
-    if (sender.startsWith(`${sessionId}/`)) {
-      const shortId = sender.slice(sessionId.length + 1);
-      if (isSafeId(shortId)) {
-        const outcome = parseTaskMessageOutcome(msg);
-        let task = tasksById.get(shortId);
-        if (!task) {
-          task = {
-            id: shortId,
-            fullId: sender,
-            stepIndex: null,
-            title: outcome.title || shortId,
-            command: "",
-            status: "running",
-            exitCode: null,
-            durationText: "",
-            startedAt: msgTs,
-            completedAt: null,
-            updatedAt: msgTs,
-            logPath: path.join(brainRoot, sessionId, ".system_generated", "tasks", `${shortId}.log`),
-            logBytes: 0,
-            preview: "",
-          };
-          tasksById.set(shortId, task);
-        }
-        if (outcome.title && (!task.title || task.title === task.id)) {
-          task.title = outcome.title;
-        }
-        task.updatedAt = maxIso(task.updatedAt, msgTs);
-        if (outcome.isFinished) {
-          task.status = outcome.status;
-          if (outcome.exitCode !== null) task.exitCode = outcome.exitCode;
-          if (outcome.durationText) task.durationText = outcome.durationText;
-          task.completedAt = msgTs || task.updatedAt;
-          if (outcome.preview) task.preview = outcome.preview;
-        } else if (outcome.preview) {
-          task.preview = outcome.preview;
-        }
-      }
+    if (applyTaskMessage(msg)) {
       continue;
     }
 
@@ -627,13 +889,41 @@ export function readSessionActivity(brainRoot, sessionId) {
       sub.lastReply = content.trim();
       sub.lastReplyAt = maxIso(sub.lastReplyAt, msgTs);
       sub.updatedAt = maxIso(sub.updatedAt, msgTs);
+      seenSubagentMessageKeys.add(`${sender}:${content.trim().slice(0, 80)}`);
       const parsedMeta = parseRoleFromMessageTitle(msg?.renderDetails?.messageTitle);
       if (parsedMeta.role && (!sub.role || sub.role === "子代理")) sub.role = parsedMeta.role;
       if (parsedMeta.typeName && (!sub.typeName || sub.typeName === "subagent")) sub.typeName = parsedMeta.typeName;
     }
   }
 
-  // Enrich tasks with live log tail and stop/kill reconciliation.
+  // Also reconcile [Message] blocks captured in transcript SYSTEM_MESSAGE entries
+  // in case messages/*.json files were absent, cleaned up, or not yet flushed.
+  for (const tmsg of transcriptMessages) {
+    const sender = tmsg.sender || "";
+    const content = tmsg.content || "";
+    if (sender === "system" && content.includes("All your subagents and background tasks have been stopped")) {
+      lastRestartNoticeAt = maxIso(lastRestartNoticeAt, tmsg.timestamp);
+      continue;
+    }
+    if (applyTaskMessage(tmsg)) continue;
+    if (isSafeId(sender) && subagentsById.has(sender)) {
+      const key = `${sender}:${content.trim().slice(0, 80)}`;
+      const sub = subagentsById.get(sender);
+      if (!seenSubagentMessageKeys.has(key)) {
+        sub.messageCount += 1;
+        seenSubagentMessageKeys.add(key);
+      }
+      if (!sub.lastReply || parseIsoMs(tmsg.timestamp) >= parseIsoMs(sub.lastReplyAt)) {
+        sub.lastReply = content.trim();
+      }
+      sub.lastReplyAt = maxIso(sub.lastReplyAt, tmsg.timestamp);
+      sub.updatedAt = maxIso(sub.updatedAt, tmsg.timestamp);
+    }
+  }
+
+  const effectiveGlobalRestartAt = maxIso(lastRestartNoticeAt, bootTimeIso);
+
+  // Enrich tasks with live log tail and stop/kill/completion reconciliation.
   const tasks = [];
   for (const task of tasksById.values()) {
     const tail = readTailSync(task.logPath, PREVIEW_TAIL_BYTES);
@@ -645,14 +935,49 @@ export function readSessionActivity(brainRoot, sessionId) {
         task.preview = line;
       }
     }
+
+    if (task.status === "running" && Number.isInteger(task.stepIndex)) {
+      const stepOutPath = path.join(
+        brainRoot,
+        sessionId,
+        ".system_generated",
+        "steps",
+        String(task.stepIndex),
+        "output.txt",
+      );
+      const stepHead = readHeadSync(stepOutPath, 1024);
+      const stepDone = stepHead ? parseStepOutputCompletion(stepHead.text) : null;
+      if (stepDone) {
+        task.status = stepDone.status;
+        if (stepDone.exitCode !== null) task.exitCode = stepDone.exitCode;
+        if (stepDone.durationText) task.durationText = stepDone.durationText;
+        task.completedAt = stepHead.mtimeIso || task.updatedAt;
+        task.updatedAt = maxIso(task.updatedAt, stepHead.mtimeIso);
+      }
+    }
+
     if (task.status === "running") {
+      const startMs = parseIsoMs(task.startedAt);
       const killedAt = killedTasks.get(task.id);
-      if (killedAt && parseIsoMs(killedAt) >= parseIsoMs(task.startedAt)) {
+      const statusDone = manageTaskFinished.get(task.id);
+      if (killedAt && parseIsoMs(killedAt) >= startMs) {
         task.status = "stopped";
         task.completedAt = killedAt;
-      } else if (lastRestartNoticeAt && parseIsoMs(lastRestartNoticeAt) > parseIsoMs(task.startedAt)) {
-        task.status = "stopped";
-        task.completedAt = lastRestartNoticeAt;
+      } else if (statusDone && parseIsoMs(statusDone.ts) >= startMs) {
+        task.status = statusDone.status;
+        if (statusDone.exitCode !== null) task.exitCode = statusDone.exitCode;
+        task.completedAt = statusDone.ts;
+      } else {
+        const absentSnapshot = !task.isDaemon
+          ? manageTaskListSnapshots.find((snap) => parseIsoMs(snap.ts) > startMs && !snap.runningIds.has(task.id))
+          : null;
+        if (absentSnapshot) {
+          task.status = "completed";
+          task.completedAt = absentSnapshot.ts;
+        } else if (effectiveGlobalRestartAt && parseIsoMs(effectiveGlobalRestartAt) > startMs) {
+          task.status = "stopped";
+          task.completedAt = effectiveGlobalRestartAt;
+        }
       }
     }
     tasks.push({
@@ -685,35 +1010,38 @@ export function readSessionActivity(brainRoot, sessionId) {
     const revivedAt = parentSentToSub.get(sub.conversationId) || "";
     const latestActivityStartMs = Math.max(parseIsoMs(sub.startedAt), parseIsoMs(revivedAt));
     const killedAt = maxIso(killedSubagents.get(sub.conversationId), killAllSubagentsAt);
+    const subRestartAt = maxIso(effectiveGlobalRestartAt, child.lastRestartAt);
 
     const killedAfterStart = killedAt && parseIsoMs(killedAt) >= latestActivityStartMs;
-    const restartedAfterStart = lastRestartNoticeAt && parseIsoMs(lastRestartNoticeAt) > latestActivityStartMs;
+    const restartedAfterStart = subRestartAt && parseIsoMs(subRestartAt) > latestActivityStartMs;
 
     const repliedAfterStart = sub.lastReplyAt && parseIsoMs(sub.lastReplyAt) >= latestActivityStartMs;
     const childFinishedAfterStart =
       child.hasFinishedTurn && parseIsoMs(child.lastTurnFinishedAt) >= latestActivityStartMs;
+    const noToolAfterReply =
+      !child.lastToolCallAt || parseIsoMs(child.lastToolCallAt) <= parseIsoMs(sub.lastReplyAt) + 2000;
+    const isCompleted =
+      (repliedAfterStart && !child.hasPendingTool && noToolAfterReply) ||
+      (childFinishedAfterStart && !child.hasPendingTool);
 
     if (killedAfterStart) {
       sub.status = "stopped";
       sub.completedAt = killedAt;
       sub.currentActivity = "已停止";
-    } else if (restartedAfterStart && !repliedAfterStart && !childFinishedAfterStart) {
-      sub.status = "stopped";
-      sub.completedAt = lastRestartNoticeAt;
-      sub.currentActivity = "服务重启已中止";
-    } else if (child.hasError && !repliedAfterStart) {
-      sub.status = "failed";
-      sub.completedAt = child.updatedAt || sub.updatedAt;
-      sub.currentActivity = child.currentActivity || "执行出错";
-    } else if (
-      (repliedAfterStart && !child.hasPendingTool && parseIsoMs(child.updatedAt) <= parseIsoMs(sub.lastReplyAt) + 10_000) ||
-      (childFinishedAfterStart && !child.hasPendingTool && (repliedAfterStart || Boolean(child.lastAssistantText)))
-    ) {
+    } else if (isCompleted) {
       sub.status = "completed";
       sub.completedAt = maxIso(sub.lastReplyAt, child.lastTurnFinishedAt) || sub.updatedAt;
       sub.currentActivity = sub.lastReply
         ? lastNonEmptyLine(sub.lastReply, 90)
         : child.currentActivity || "已完成";
+    } else if (restartedAfterStart) {
+      sub.status = "stopped";
+      sub.completedAt = subRestartAt;
+      sub.currentActivity = "服务重启已中止";
+    } else if (child.hasError && !repliedAfterStart) {
+      sub.status = "failed";
+      sub.completedAt = child.updatedAt || sub.updatedAt;
+      sub.currentActivity = child.currentActivity || "执行出错";
     } else {
       sub.status = "running";
       sub.currentActivity = child.exists ? child.currentActivity : "启动中…";
@@ -764,13 +1092,13 @@ export function readSessionActivity(brainRoot, sessionId) {
   };
 }
 
-export function readTaskDetail(brainRoot, sessionId, taskId, { maxBytes = DEFAULT_LOG_TAIL_BYTES } = {}) {
+export function readTaskDetail(brainRoot, sessionId, taskId, { maxBytes = DEFAULT_LOG_TAIL_BYTES, bootTimeIso = "" } = {}) {
   if (!brainRoot || !isSafeId(sessionId) || !isSafeId(taskId)) {
     const err = new Error("非法的任务标识。");
     err.status = 400;
     throw err;
   }
-  const activity = readSessionActivity(brainRoot, sessionId);
+  const activity = readSessionActivity(brainRoot, sessionId, { bootTimeIso });
   const task = activity.tasks.find((t) => t.id === taskId);
   const logPath = path.join(brainRoot, sessionId, ".system_generated", "tasks", `${taskId}.log`);
   const tail = readTailSync(logPath, maxBytes);
@@ -811,13 +1139,13 @@ export function readTaskDetail(brainRoot, sessionId, taskId, { maxBytes = DEFAUL
   };
 }
 
-export function readSubagentDetail(brainRoot, sessionId, subagentId, { maxEvents = 120 } = {}) {
+export function readSubagentDetail(brainRoot, sessionId, subagentId, { maxEvents = 120, bootTimeIso = "" } = {}) {
   if (!brainRoot || !isSafeId(sessionId) || !isSafeId(subagentId)) {
     const err = new Error("非法的子代理标识。");
     err.status = 400;
     throw err;
   }
-  const activity = readSessionActivity(brainRoot, sessionId);
+  const activity = readSessionActivity(brainRoot, sessionId, { bootTimeIso });
   const sub = activity.subagents.find((s) => s.conversationId === subagentId);
   if (!sub) {
     const err = new Error("当前会话下未找到该子代理。");

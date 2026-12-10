@@ -3160,14 +3160,29 @@ function updateItemElement(wrap, item) {
       details.appendChild(body);
       wrap.appendChild(details);
     }
-    const status = String(item.status || "in_progress").toLowerCase();
+    const rawStatus = String(item.status || "in_progress").toLowerCase();
     const info = describeToolCall(item);
+    const linkedStatus = info.linkedTask?.status || info.linkedSubagent?.status || "";
+    let status = rawStatus;
+    if (linkedStatus === "running") {
+      status = "in_progress";
+    } else if (linkedStatus === "completed" || linkedStatus === "failed" || linkedStatus === "stopped") {
+      status = linkedStatus;
+    } else if (
+      (status === "in_progress" || status === "running" || status === "pending") &&
+      state.snapshot &&
+      !state.snapshot.running
+    ) {
+      status = "completed";
+    }
     const statusHtml =
       status === "completed"
         ? '<span class="tool-state completed" title="已完成">✓</span>'
         : status === "failed" || status === "error"
           ? '<span class="tool-state failed" title="失败">✕</span>'
-          : '<span class="pulse-dot" title="执行中"></span>';
+          : status === "stopped"
+            ? '<span class="activity-status-icon stopped" title="已停止">■</span>'
+            : '<span class="pulse-dot" title="执行中"></span>';
     const tsLabel = formatMessageTime(item.timestamp);
     const tsHtml = tsLabel
       ? `<time class="card-time" datetime="${escapeHtml(item.timestamp)}" title="${escapeHtml(formatFullTime(item.timestamp))}">${escapeHtml(tsLabel)}</time>`
@@ -4259,6 +4274,12 @@ function handleWsMessage(msg) {
     for (const item of state.snapshot.messages) {
       if (item.streaming) {
         item.streaming = false;
+        const node = el.messages.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`);
+        if (node) updateItemElement(node, item);
+      } else if (
+        item.type === "tool" &&
+        ["in_progress", "running", "pending"].includes(String(item.status || "").toLowerCase())
+      ) {
         const node = el.messages.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`);
         if (node) updateItemElement(node, item);
       }

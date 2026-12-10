@@ -2100,3 +2100,263 @@ test("agy-web URL-ifies live uploaded images, paginates session messages, suppor
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("session-activity reconciles completed/stale background tasks and subagents without false running states", async () => {
+  const brainRoot = await mkdtemp(path.join(os.tmpdir(), "agy-activity-stale-"));
+  const sid = "ses_stale_check";
+  const subDoneId = "sub_done_late";
+  const subRestartedId = "sub_restarted_mid";
+
+  try {
+    const logsDir = path.join(brainRoot, sid, ".system_generated", "logs");
+    const msgsDir = path.join(brainRoot, sid, ".system_generated", "messages");
+    const step4Dir = path.join(brainRoot, sid, ".system_generated", "steps", "4");
+    const subDoneLogs = path.join(brainRoot, subDoneId, ".system_generated", "logs");
+    const subRestartLogs = path.join(brainRoot, subRestartedId, ".system_generated", "logs");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(msgsDir, { recursive: true });
+    await mkdir(step4Dir, { recursive: true });
+    await mkdir(subDoneLogs, { recursive: true });
+    await mkdir(subRestartLogs, { recursive: true });
+
+    const transcript = [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:00Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: '"check-status.sh"', toolSummary: '"Task with still running output"' } },
+          { name: "run_command", args: { CommandLine: '"echo via-sysmsg"', toolSummary: '"Task finished via SYSTEM_MESSAGE"' } },
+          { name: "run_command", args: { CommandLine: '"echo via-step-output"', toolSummary: '"Task finished via step output"' } },
+          { name: "run_command", args: { CommandLine: '"echo via-manage-status"', toolSummary: '"Task finished via manage_task status"' } },
+          { name: "schedule", args: { DurationSeconds: "15", Prompt: '"Reminder ping"' } },
+          { name: "run_command", args: { CommandLine: '"sleep 999"', toolSummary: '"Orphan before container boot"' } },
+          { name: "invoke_subagent", args: { Role: '"Late Finisher"', TypeName: '"research"', Prompt: '"Finish silently"' } },
+          { name: "invoke_subagent", args: { Role: '"Mid Restart"', TypeName: '"self"', Prompt: '"Interrupted worker"' } },
+        ],
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-10T01:00:01Z",
+        content: `Tool is running as a background task with task id: ${sid}/task-2`,
+      },
+      {
+        step_index: 3,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-10T01:00:01Z",
+        content: `Tool is running as a background task with task id: ${sid}/task-3`,
+      },
+      {
+        step_index: 4,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-10T01:00:01Z",
+        content: `Tool is running as a background task with task id: ${sid}/task-4`,
+      },
+      {
+        step_index: 5,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-10T01:00:01Z",
+        content: `Tool is running as a background task with task id: ${sid}/task-5`,
+      },
+      {
+        step_index: 6,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-10T01:00:01Z",
+        content: `Tool is running as a background task with task id: ${sid}/task-6`,
+      },
+      {
+        step_index: 7,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-10T01:00:01Z",
+        content: `Tool is running as a background task with task id: ${sid}/task-7`,
+      },
+      {
+        step_index: 8,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:02Z",
+        content: `Created the following subagent:\n{"conversationId": "${subDoneId}"}`,
+      },
+      {
+        step_index: 9,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:02Z",
+        content: `Created the following subagent:\n{"conversationId": "${subRestartedId}"}`,
+      },
+      // task-3 finished only inside transcript SYSTEM_MESSAGE (no messages/*.json file)
+      {
+        step_index: 10,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:20Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T01:00:19Z sender=${sid}/task-3 priority=MESSAGE_PRIORITY_HIGH content=Task id "${sid}/task-3" finished with result:\nDuration: 18s\nCommand exited with code 0.\n\nCommand output:\nOK from transcript\n</SYSTEM_MESSAGE>`,
+      },
+      // task-5 confirmed finished via manage_task(status)
+      {
+        step_index: 11,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:25Z",
+        tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: `"${sid}/task-5"` } }],
+      },
+      {
+        step_index: 12,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:25Z",
+        content: "Task Status: completed\nCommand exited with code 0.\n",
+      },
+      // One-shot timer task-6 fires with custom user prompt (no "finished" text)
+      {
+        step_index: 13,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:16Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T01:00:16Z sender=${sid}/task-6 priority=MESSAGE_PRIORITY_HIGH content=Reminder ping\n</SYSTEM_MESSAGE>`,
+      },
+      // A fresh task started AFTER container boot must remain running
+      {
+        step_index: 14,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-10T02:05:00Z",
+        tool_calls: [{ name: "run_command", args: { CommandLine: '"sleep 60"', toolSummary: '"Fresh post-boot job"' } }],
+      },
+      {
+        step_index: 15,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-10T02:05:01Z",
+        content: `Tool is running as a background task with task id: ${sid}/task-15`,
+      },
+    ];
+    await writeFile(path.join(logsDir, "transcript.jsonl"), transcript.map((e) => JSON.stringify(e)).join("\n") + "\n");
+
+    // task-2 finished with code 0, but stdout mentions "still running" and "notification timeout"
+    await writeFile(
+      path.join(msgsDir, "msg-task2.json"),
+      JSON.stringify({
+        id: "msg-task2",
+        sender: `${sid}/task-2`,
+        timestamp: "2026-12-10T01:00:10Z",
+        renderDetails: { messageTitle: "Task with still running output finished" },
+        content:
+          `Task id "${sid}/task-2" finished with result:\nDuration: 9s\nCommand exited with code 0.\n\nCommand output:\nChecked workers: 0 still running (notification timeout disabled)\n`,
+      }),
+    );
+
+    // task-4 only has steps/4/output.txt on disk
+    await writeFile(path.join(step4Dir, "output.txt"), "Duration: 5s\nCommand exited with code 0.\n\nCommand output:\ndone\n");
+
+    // Subagent 1 replied via send_message, then wrote a final DONE planner turn 30s later with empty text
+    await writeFile(
+      path.join(msgsDir, "msg-sub1.json"),
+      JSON.stringify({
+        id: "msg-sub1",
+        sender: subDoneId,
+        timestamp: "2026-12-10T01:00:15Z",
+        renderDetails: { messageTitle: "Message from Late Finisher (research)" },
+        content: "All findings reported.",
+      }),
+    );
+    await writeFile(
+      path.join(subDoneLogs, "transcript.jsonl"),
+      [
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-10T01:00:14Z",
+          tool_calls: [{ name: "send_message", args: { Recipient: `"${sid}"`, Message: '"All findings reported."' } }],
+        },
+        {
+          step_index: 2,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-10T01:00:15Z",
+          content: `Message sent to ${sid}`,
+        },
+        {
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-10T01:00:45Z",
+          thinking: "Wrapped up cleanly.",
+          content: "",
+        },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+    );
+
+    // Subagent 2 sent an interim update, then started another tool that got interrupted by container restart
+    await writeFile(
+      path.join(msgsDir, "msg-sub2.json"),
+      JSON.stringify({
+        id: "msg-sub2",
+        sender: subRestartedId,
+        timestamp: "2026-12-10T01:00:12Z",
+        renderDetails: { messageTitle: "Message from Mid Restart (self)" },
+        content: "Halfway done, starting heavy compile...",
+      }),
+    );
+    await writeFile(
+      path.join(subRestartLogs, "transcript.jsonl"),
+      [
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-10T01:00:12Z",
+          tool_calls: [{ name: "send_message", args: { Recipient: `"${sid}"`, Message: '"Halfway done"' } }],
+        },
+        {
+          step_index: 2,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-10T01:00:12Z",
+          content: `Message sent to ${sid}`,
+        },
+        {
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-10T01:00:30Z",
+          tool_calls: [{ name: "run_command", args: { CommandLine: '"cargo build"' } }],
+        },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+    );
+
+    const act = readSessionActivity(brainRoot, sid, { bootTimeIso: "2026-12-10T02:00:00Z" });
+    const taskStatus = Object.fromEntries(act.tasks.map((t) => [t.id, t.status]));
+    expect(taskStatus).toEqual({
+      "task-2": "completed",
+      "task-3": "completed",
+      "task-4": "completed",
+      "task-5": "completed",
+      "task-6": "completed",
+      "task-7": "stopped",
+      "task-15": "running",
+    });
+
+    const subStatus = Object.fromEntries(act.subagents.map((s) => [s.conversationId, s.status]));
+    expect(subStatus).toEqual({
+      [subDoneId]: "completed",
+      [subRestartedId]: "stopped",
+    });
+    expect(act.activeCount).toBe(1);
+  } finally {
+    await rm(brainRoot, { recursive: true, force: true });
+  }
+});
