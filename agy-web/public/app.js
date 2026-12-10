@@ -1940,10 +1940,20 @@ function renderHeaderMeta() {
   }
 
   if (snap?.usage && snap.usage.size > 0) {
+    const used = Math.max(0, Number(snap.usage.used) || 0);
+    const size = Math.max(1, Number(snap.usage.size) || 1);
+    const ratio = Math.max(0, Math.min(1, used / size));
+    const pct = Math.round(ratio * 100);
+    const tone = pct >= 90 ? "danger" : pct >= 70 ? "warn" : "";
     el.usageBadge.hidden = false;
-    el.usageBadge.textContent = `${formatTokens(snap.usage.used)} / ${formatTokens(snap.usage.size)}`;
+    el.usageBadge.textContent = `${formatTokens(used)}/${formatTokens(size)} · ${pct}%`;
+    el.usageBadge.style.setProperty("--usage-pct", `${(ratio * 100).toFixed(1)}%`);
+    el.usageBadge.classList.toggle("warn", tone === "warn");
+    el.usageBadge.classList.toggle("danger", tone === "danger");
+    el.usageBadge.title = `上下文用量：${used.toLocaleString()} / ${size.toLocaleString()} tokens (${(ratio * 100).toFixed(1)}%)`;
   } else {
     el.usageBadge.hidden = true;
+    el.usageBadge.classList.remove("warn", "danger");
   }
 
   const running = Boolean(snap?.running);
@@ -1977,9 +1987,31 @@ function setLiveStatus(text) {
 
 function renderConfigSheet() {
   el.configSheetBody.innerHTML = "";
+  const usage = state.snapshot?.usage;
+  if (usage && usage.size > 0) {
+    const used = Math.max(0, Number(usage.used) || 0);
+    const size = Math.max(1, Number(usage.size) || 1);
+    const ratio = Math.max(0, Math.min(1, used / size));
+    const pct = Math.round(ratio * 100);
+    const tone = pct >= 90 ? "danger" : pct >= 70 ? "warn" : "";
+    const card = document.createElement("div");
+    card.className = "config-usage-card";
+    card.innerHTML =
+      `<div class="config-usage-head">` +
+      `<span class="config-usage-label">上下文占用</span>` +
+      `<span class="config-usage-val${tone ? ` ${tone}` : ""}">${escapeHtml(formatTokens(used))} / ${escapeHtml(formatTokens(size))} (${pct}%)</span>` +
+      `</div>` +
+      `<div class="config-usage-track" aria-hidden="true">` +
+      `<div class="config-usage-fill${tone ? ` ${tone}` : ""}" style="width: ${(ratio * 100).toFixed(1)}%"></div>` +
+      `</div>`;
+    el.configSheetBody.appendChild(card);
+  }
+
   const opts = state.snapshot?.configOptions || [];
   if (!opts.length) {
-    el.configSheetBody.textContent = "当前会话暂无可切换参数。";
+    const empty = document.createElement("div");
+    empty.textContent = "当前会话暂无可切换参数。";
+    el.configSheetBody.appendChild(empty);
     return;
   }
 

@@ -59,20 +59,20 @@
 
     <main class="main-pane">
       <header class="topbar">
-        <div class="topbar-left">
+        <div class="topbar-title-row">
           <button id="open-drawer-btn" class="icon-btn mobile-only" type="button" aria-label="打开会话列表">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
           </button>
-          <div class="title-block">
-            <h1 id="session-title" class="session-title">Agy WebUI</h1>
-            <button id="config-pill" class="config-pill" type="button" title="切换模型、思考深度与权限模式">
-              <span id="config-pill-text">加载中…</span>
-              <span class="pill-caret">▾</span>
-            </button>
-          </div>
+          <h1 id="session-title" class="session-title">Agy WebUI</h1>
+        </div>
+        <div class="topbar-meta">
+          <button id="config-pill" class="config-pill" type="button" title="切换模型、思考深度与权限模式">
+            <span id="config-pill-text">加载中…</span>
+            <span class="pill-caret">▾</span>
+          </button>
+          <span id="usage-badge" class="usage-badge" hidden></span>
         </div>
         <div class="topbar-right">
-          <span id="usage-badge" class="usage-badge" hidden></span>
           <button id="quota-btn" class="quota-pill" type="button" title="查看可用额度" aria-label="查看可用额度">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14l4-4"/><path d="M4.93 19.07a10 10 0 1 1 14.14 0"/></svg>
             <span id="quota-pill-text">--</span>

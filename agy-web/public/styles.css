@@ -416,33 +416,40 @@ html, body {
 
 .topbar {
   flex-shrink: 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "title actions"
+    "meta actions";
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  column-gap: 10px;
+  row-gap: 3px;
   padding: 10px 14px;
   padding-top: max(10px, env(safe-area-inset-top));
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
 }
 
-.topbar-left {
+.topbar-title-row {
+  grid-area: title;
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1;
 }
 
-.title-block {
-  min-width: 0;
+.topbar-meta {
+  grid-area: meta;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .session-title {
   margin: 0;
+  min-width: 0;
+  flex: 1;
   font-size: 14.5px;
   font-weight: 650;
   overflow: hidden;
@@ -451,7 +458,6 @@ html, body {
 }
 
 .config-pill {
-  align-self: flex-start;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -462,6 +468,8 @@ html, body {
   padding: 2px 9px;
   font-size: 12px;
   cursor: pointer;
+  min-width: 0;
+  flex: 0 1 auto;
   max-width: 100%;
 }
 
@@ -477,6 +485,7 @@ html, body {
 }
 
 .topbar-right {
+  grid-area: actions;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -484,6 +493,10 @@ html, body {
 }
 
 .usage-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11.5px;
   font-family: var(--font-mono);
   color: var(--text-subtle);
@@ -491,7 +504,106 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 999px;
   padding: 2px 8px;
-  margin-right: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.usage-badge::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: var(--usage-pct, 0%);
+  background: var(--accent);
+  opacity: 0.72;
+  pointer-events: none;
+  transition: width 0.2s ease;
+}
+
+.usage-badge.warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
+}
+
+.usage-badge.warn::after {
+  background: var(--warn);
+  opacity: 0.9;
+}
+
+.usage-badge.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--border));
+}
+
+.usage-badge.danger::after {
+  background: var(--danger);
+  opacity: 0.95;
+}
+
+.usage-badge[hidden] {
+  display: none;
+}
+
+.config-usage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.config-usage-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.config-usage-label {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.config-usage-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.config-usage-val.warn {
+  color: var(--warn);
+}
+
+.config-usage-val.danger {
+  color: var(--danger);
+}
+
+.config-usage-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-card-hover);
+  overflow: hidden;
+}
+
+.config-usage-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.config-usage-fill.warn {
+  background: var(--warn);
+}
+
+.config-usage-fill.danger {
+  background: var(--danger);
 }
 
 .quota-pill {
@@ -3456,17 +3568,39 @@ img.lazy-error {
     transform: translateX(0);
   }
 
-  .usage-badge {
-    display: none;
-  }
-
   .tool-summary-right .card-time {
     display: none;
   }
 
   .topbar {
-    padding: 8px 10px;
+    grid-template-areas:
+      "title actions"
+      "meta meta";
+    column-gap: 6px;
+    row-gap: 5px;
+    padding: 8px 10px 7px;
     padding-top: max(8px, env(safe-area-inset-top));
+  }
+
+  .topbar-title-row {
+    gap: 6px;
+  }
+
+  .topbar-meta {
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .topbar-meta .usage-badge {
+    margin-left: auto;
+    font-size: 11px;
+    padding: 2px 7px;
+  }
+
+  :root.keyboard-open .topbar {
+    row-gap: 4px;
+    padding-top: 6px;
+    padding-bottom: 5px;
   }
 
   .topbar-right {
