@@ -1014,6 +1014,17 @@ config**, and merge this entry into `mcpServers` (replace the absolute paths):
       "args": ["--space", "shared"],
       "env": {
         "MEMORY_ROOT": "/absolute/path/to/memory-workspace"
+      },
+      "tools": {
+        "memory_recall": {
+          "eager": true
+        },
+        "memory_search": {
+          "eager": true
+        },
+        "memory_read": {
+          "eager": true
+        }
       }
     }
   }

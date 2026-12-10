@@ -767,6 +767,11 @@ def test_compose_startup_syncs_agy_memory_mcp_and_hooks(tmp_path, compose_name, 
         "command": "bun",
         "args": ["--no-install", str(profile / "memory-mcp" / "server.js"), "--space", expected_space],
         "env": {"MEMORY_ROOT": str(mem_root)},
+        "tools": {
+            "memory_recall": {"eager": True},
+            "memory_search": {"eager": True},
+            "memory_read": {"eager": True},
+        },
     }
 
     hooks_cfg = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())
