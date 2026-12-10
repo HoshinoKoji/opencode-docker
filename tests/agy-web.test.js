@@ -7,7 +7,12 @@ import {
   extractPlanEntriesFromToolCall,
   hydrateMessagesWithTranscriptImages,
 } from "../agy-web/acp-bridge.js";
-import { highlightCodeLines, parseLocalFileHref, renderMarkdown } from "../agy-web/public/markdown.js";
+import {
+  LAZY_IMAGE_PLACEHOLDER,
+  highlightCodeLines,
+  parseLocalFileHref,
+  renderMarkdown,
+} from "../agy-web/public/markdown.js";
 import {
   cleanTerminalLog,
   readSessionActivity,
@@ -500,6 +505,74 @@ test("agy-web hydrates historical uploaded images from transcript and serves med
     ["assistant", "Welcome back!", []],
     ["user", "", ["uploaded_media_2.gif"]],
     ["assistant", "Nice GIF!", []],
+  ]);
+
+  // Unit check: image-only FIRST turn must stay before the first reply and hydrate first-turn timestamps,
+  // and an image-only follow-up after a multi-part assistant reply must be placed after all parts.
+  const imgFirstSid = "ses_image_first";
+  const imgFirstLogs = path.join(brainRoot, imgFirstSid, ".system_generated", "logs");
+  await mkdir(imgFirstLogs, { recursive: true });
+  await writeFile(
+    path.join(imgFirstLogs, "transcript.jsonl"),
+    [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2026-12-10T00:12:07Z",
+        content: `<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n- ${brainRoot}/${imgFirstSid}/.user_uploaded/first_pic.jpg\n</ADDITIONAL_METADATA>`,
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-10T00:12:08Z",
+        thinking: "Inspecting uploaded photo...",
+        tool_calls: [{ name: "read_file" }],
+        content: "Part 1 before tool",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-10T00:12:54Z",
+        thinking: "Composing final reply...",
+        content: "First full reply",
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "USER_INPUT",
+        created_at: "2026-12-10T00:15:58Z",
+        content: `<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n- ${brainRoot}/${imgFirstSid}/.user_uploaded/second_pic.jpg\n</ADDITIONAL_METADATA>`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-10T00:16:02Z",
+        content: "Second reply",
+      }),
+    ].join("\n") + "\n",
+  );
+  const replayedImgFirst = hydrateMessagesWithTranscriptImages(
+    [
+      { id: "th1", type: "thought", text: "Inspecting uploaded photo...", timestamp: "2099-01-01T00:00:00Z" },
+      { id: "tl1", type: "tool", name: "read_file", timestamp: "2099-01-01T00:00:00Z" },
+      { id: "as1a", type: "assistant", text: "Part 1 before tool", timestamp: "2099-01-01T00:00:00Z" },
+      { id: "th2", type: "thought", text: "Composing final reply...", timestamp: "2099-01-01T00:00:00Z" },
+      { id: "as1b", type: "assistant", text: "First full reply", timestamp: "2099-01-01T00:00:00Z" },
+      { id: "as2", type: "assistant", text: "Second reply", timestamp: "2099-01-01T00:00:00Z" },
+    ],
+    brainRoot,
+    imgFirstSid,
+  );
+  expect(
+    replayedImgFirst.map((m) => [m.type, m.timestamp, m.images?.map((i) => i.filename) || []]),
+  ).toEqual([
+    ["user", "2026-12-10T00:12:07Z", ["first_pic.jpg"]],
+    ["thought", "2026-12-10T00:12:08Z", []],
+    ["tool", "2026-12-10T00:12:08Z", []],
+    ["assistant", "2026-12-10T00:12:08Z", []],
+    ["thought", "2026-12-10T00:12:54Z", []],
+    ["assistant", "2026-12-10T00:12:54Z", []],
+    ["user", "2026-12-10T00:15:58Z", ["second_pic.jpg"]],
+    ["assistant", "2026-12-10T00:16:02Z", []],
   ]);
 
   const instance = startAgyWeb({
@@ -1850,6 +1923,180 @@ test("agy-web serves session activity endpoints and pushes live WebSocket activi
     ws.close();
   } finally {
     await inst.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy-web URL-ifies live uploaded images, paginates session messages, supports ETag 304, and emits lazy markdown images", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-lazy-"));
+  const mockPath = path.join(dir, "mock-acp.js");
+  const brainRoot = path.join(dir, "brain");
+  const localImgPath = path.join(dir, "chart.png");
+  await writeFile(mockPath, MOCK_ACP_SCRIPT);
+  await writeFile(localImgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]));
+
+  // Markdown lazy image rendering mode keeps real URLs out of src until viewport observer loads them
+  const lazyHtml = renderMarkdown("![图1](chart.png)\n\n![外链](https://example.com/a.png)", {
+    basePath: dir,
+    lazyImages: true,
+  });
+  expect(lazyHtml).toContain(`src="${LAZY_IMAGE_PLACEHOLDER}"`);
+  expect(lazyHtml).toContain('data-lazy-src="/api/files/raw?path=chart.png');
+  expect(lazyHtml).toContain('data-lazy-src="https://example.com/a.png"');
+  expect(lazyHtml).toContain('class="md-inline-img clickable lazy-img"');
+  expect(lazyHtml).toContain('decoding="async"');
+
+  const instance = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    brainRoot,
+    password: "pw",
+    acpCommand: ["bun", mockPath],
+  });
+  const auth = { Authorization: "Basic " + Buffer.from("u:pw").toString("base64") };
+  const url = (p) => new URL(p, instance.url);
+
+  try {
+    // 1. /api/files/raw supports ETag + 304 Not Modified and invalidates on file change
+    const rawUrl = url(`/api/files/raw?path=${encodeURIComponent(localImgPath)}`);
+    const raw1 = await fetch(rawUrl, { headers: auth });
+    expect(raw1.status).toBe(200);
+    const etag1 = raw1.headers.get("etag");
+    expect(etag1).toBeTruthy();
+    expect(new Uint8Array(await raw1.arrayBuffer())).toEqual(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]));
+
+    const raw304 = await fetch(rawUrl, { headers: { ...auth, "If-None-Match": etag1 } });
+    expect(raw304.status).toBe(304);
+
+    await writeFile(localImgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x09, 0x08, 0x07]));
+    const raw2 = await fetch(rawUrl, { headers: { ...auth, "If-None-Match": etag1 } });
+    expect(raw2.status).toBe(200);
+    expect(raw2.headers.get("etag")).not.toBe(etag1);
+
+    // 2. Create a session and send multiple turns, including an uploaded image
+    const created = await (
+      await fetch(url("/api/sessions"), {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    const sid = created.snapshot.sessionId;
+
+    const wsUrl = url(`/ws?sessionId=${sid}`).toString().replace(/^http/, "ws");
+    const ws = new WebSocket(wsUrl, { headers: auth });
+    await new Promise((res, rej) => {
+      ws.addEventListener("open", res);
+      ws.addEventListener("error", rej);
+    });
+    const waitTurnEnd = () =>
+      new Promise((res) => {
+        const handler = (ev) => {
+          const m = JSON.parse(String(ev.data));
+          if (m.type === "turn_end" && m.sessionId === sid) {
+            ws.removeEventListener("message", handler);
+            res(m);
+          }
+        };
+        ws.addEventListener("message", handler);
+      });
+
+    const samplePngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x42, 0x43]);
+    const sampleBase64 = samplePngBytes.toString("base64");
+
+    // Turn 1 with an inline image upload -> must be stored as a lightweight media URL (no raw base64 in snapshot)
+    const p1 = waitTurnEnd();
+    const prompt1 = await (
+      await fetch(url(`/api/sessions/${sid}/prompt`), {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Turn 1 with image",
+          images: [{ mimeType: "image/png", data: sampleBase64 }],
+        }),
+      })
+    ).json();
+    await p1;
+
+    expect(prompt1.userItem.images).toHaveLength(1);
+    expect(prompt1.userItem.images[0].data).toBeUndefined();
+    expect(prompt1.userItem.images[0].url).toMatch(new RegExp(`^/api/sessions/${sid}/media/web_[0-9a-f]+\\.png$`));
+
+    // Fetch stored media URL + check ETag 304
+    const mediaUrl = url(prompt1.userItem.images[0].url);
+    const mediaRes = await fetch(mediaUrl, { headers: auth });
+    expect(mediaRes.status).toBe(200);
+    expect(mediaRes.headers.get("content-type")).toBe("image/png");
+    const mediaEtag = mediaRes.headers.get("etag");
+    expect(mediaEtag).toBeTruthy();
+    expect(new Uint8Array(await mediaRes.arrayBuffer())).toEqual(new Uint8Array(samplePngBytes));
+
+    const media304 = await fetch(mediaUrl, { headers: { ...auth, "If-None-Match": mediaEtag } });
+    expect(media304.status).toBe(304);
+
+    // Send 3 more turns so total messages = 4 * 3 = 12 (user + thought + assistant per turn)
+    for (let i = 2; i <= 4; i++) {
+      const p = waitTurnEnd();
+      await fetch(url(`/api/sessions/${sid}/prompt`), {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ text: `Turn ${i}` }),
+      });
+      await p;
+    }
+
+    // 3. Paginated initial snapshot (?limit=4) returns only the latest 4 items
+    const pagedInit = await (await fetch(url(`/api/sessions/${sid}?limit=4`), { headers: auth })).json();
+    expect(pagedInit.snapshot.totalMessages).toBe(12);
+    expect(pagedInit.snapshot.messages).toHaveLength(4);
+    expect(pagedInit.snapshot.startIndex).toBe(8);
+    expect(pagedInit.snapshot.hasMore).toBe(true);
+    expect(pagedInit.snapshot.messages.at(-1).text).toBe("Echo: Turn 4");
+
+    // 4. Fetch older pages backward via /api/sessions/:id/messages (by index and by messageId)
+    const page2 = await (
+      await fetch(url(`/api/sessions/${sid}/messages?before=${pagedInit.snapshot.startIndex}&limit=5`), { headers: auth })
+    ).json();
+    expect(page2.messages).toHaveLength(5);
+    expect(page2.startIndex).toBe(3);
+    expect(page2.hasMore).toBe(true);
+
+    const oldestFromPage2 = page2.messages[0].id;
+    const page3 = await (
+      await fetch(url(`/api/sessions/${sid}/messages?before=${encodeURIComponent(oldestFromPage2)}&limit=5`), {
+        headers: auth,
+      })
+    ).json();
+    expect(page3.messages).toHaveLength(3);
+    expect(page3.startIndex).toBe(0);
+    expect(page3.hasMore).toBe(false);
+    expect(page3.messages[0].type).toBe("user");
+    expect(page3.messages[0].text).toBe("Turn 1 with image");
+    expect(page3.messages[0].images[0].data).toBeUndefined();
+    expect(page3.messages[0].images[0].url).toBe(prompt1.userItem.images[0].url);
+
+    // 5. Rewind to Turn 1 restores the .web_media image bytes into draft.images cleanly
+    const rewound = await (
+      await fetch(url(`/api/sessions/${sid}/rewind`), {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: page3.messages[0].id }),
+      })
+    ).json();
+    expect(rewound.draft.text).toBe("Turn 1 with image");
+    expect(rewound.draft.images).toHaveLength(1);
+    expect(rewound.draft.images[0].data).toBe(sampleBase64);
+
+    // 6. Unpaginated GET /api/sessions/:id remains backward-compatible and returns all messages
+    const fullSnap = await (await fetch(url(`/api/sessions/${sid}`), { headers: auth })).json();
+    expect(fullSnap.snapshot.messages).toHaveLength(12);
+    expect(fullSnap.snapshot.startIndex).toBe(0);
+    expect(fullSnap.snapshot.hasMore).toBe(false);
+
+    ws.close();
+  } finally {
+    await instance.stop(true);
     await rm(dir, { recursive: true, force: true });
   }
 });

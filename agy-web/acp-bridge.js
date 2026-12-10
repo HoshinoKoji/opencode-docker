@@ -320,16 +320,20 @@ function mimeToExt(mimeType) {
 
 function resolveMediaFilePath(brainRoot, fallbackSessionId, img) {
   if (!brainRoot || !img) return null;
+  const pickExisting = (sid, filename) => {
+    const uploaded = path.join(brainRoot, sid, ".user_uploaded", filename);
+    if (fs.existsSync(uploaded)) return { filePath: uploaded, filename };
+    const webMedia = path.join(brainRoot, sid, ".web_media", filename);
+    if (fs.existsSync(webMedia)) return { filePath: webMedia, filename };
+    return { filePath: uploaded, filename };
+  };
   if (typeof img.url === "string") {
     const match = img.url.match(/^\/api\/sessions\/([^/]+)\/media\/([^/]+)$/);
     if (match) {
       const sid = decodeURIComponent(match[1]);
       const filename = decodeURIComponent(match[2]);
       if (/^[\w-]+$/.test(sid) && /^[\w.-]+$/.test(filename) && !filename.includes("..")) {
-        return {
-          filePath: path.join(brainRoot, sid, ".user_uploaded", filename),
-          filename,
-        };
+        return pickExisting(sid, filename);
       }
     }
   }
@@ -339,15 +343,12 @@ function resolveMediaFilePath(brainRoot, fallbackSessionId, img) {
     !img.filename.includes("..") &&
     /^[\w-]+$/.test(fallbackSessionId)
   ) {
-    return {
-      filePath: path.join(brainRoot, fallbackSessionId, ".user_uploaded", img.filename),
-      filename: img.filename,
-    };
+    return pickExisting(fallbackSessionId, img.filename);
   }
   return null;
 }
 
-function copyPriorImagesToSession(priorMessages, brainRoot, sourceSessionId, targetSessionId) {
+function copyPriorImagesToSession(priorMessages, brainRoot, sourceSessionId, targetSessionId, readMediaBytes = null) {
   if (!brainRoot || !/^[\w-]+$/.test(targetSessionId)) return priorMessages;
   const destDir = path.join(brainRoot, targetSessionId, ".user_uploaded");
   let dirReady = false;
@@ -366,7 +367,14 @@ function copyPriorImagesToSession(priorMessages, brainRoot, sourceSessionId, tar
         if (resolved && fs.existsSync(resolved.filePath)) {
           buf = fs.readFileSync(resolved.filePath);
           origName = resolved.filename;
-        } else if (typeof img?.data === "string" && img.data.length > 0) {
+        } else if (typeof readMediaBytes === "function") {
+          const fallback = readMediaBytes(sourceSessionId, img);
+          if (fallback?.bytes) {
+            buf = fallback.bytes;
+            origName = fallback.filename || origName;
+          }
+        }
+        if (!buf && typeof img?.data === "string" && img.data.length > 0) {
           buf = Buffer.from(img.data, "base64");
         }
         if (!buf) {
@@ -512,20 +520,52 @@ export function hydrateMessagesWithTranscriptImages(messages, brainRoot, session
         searchFrom = foundIdx + 1;
       }
     } else if (turn.files.length > 0) {
-      // Advance past the previous turn's assistant reply before inserting image-only user bubble.
       let insertAt = searchFrom;
-      let sawAssistant = false;
-      while (insertAt < out.length) {
-        const cur = out[insertAt];
-        if (cur.type === "user") break;
-        if (cur.type === "assistant") {
-          sawAssistant = true;
-          insertAt++;
-          break;
+      if (anchors.length > 0) {
+        // Advance past the previous turn's assistant reply before inserting an image-only user bubble.
+        const prevTurn = anchors[anchors.length - 1].turn;
+        const prevHasPlannerTrace =
+          prevTurn.assistants.length > 0 || prevTurn.thoughts.length > 0 || prevTurn.tools.length > 0;
+        const expectedAssistants = prevTurn.assistants.length > 0 ? prevTurn.assistants.length : prevHasPlannerTrace ? 0 : 1;
+
+        if (expectedAssistants > 0) {
+          let seenAssistants = 0;
+          let scan = searchFrom;
+          while (scan < out.length) {
+            const cur = out[scan];
+            if (cur.type === "user") break;
+            if (cur.type === "assistant") {
+              seenAssistants++;
+              scan++;
+              if (seenAssistants >= expectedAssistants) break;
+              continue;
+            }
+            scan++;
+          }
+          if (seenAssistants > 0) {
+            insertAt = scan;
+          }
+        } else {
+          // Previous turn had thoughts/tools only (no assistant text); advance past them.
+          let leftThoughts = prevTurn.thoughts.length;
+          let leftTools = prevTurn.tools.length;
+          let scan = searchFrom;
+          while (scan < out.length && (leftThoughts > 0 || leftTools > 0)) {
+            const cur = out[scan];
+            if (cur.type === "user" || cur.type === "assistant") break;
+            if (cur.type === "thought" && leftThoughts > 0) {
+              leftThoughts--;
+              scan++;
+            } else if (cur.type === "tool" && leftTools > 0) {
+              leftTools--;
+              scan++;
+            } else {
+              break;
+            }
+          }
+          insertAt = scan;
         }
-        insertAt++;
       }
-      if (!sawAssistant) insertAt = searchFrom;
       const synthetic = {
         id: `media-step-${turn.stepIndex}`,
         type: "user",
@@ -670,6 +710,7 @@ export class AcpBridge {
 
     this.pending = new Map();
     this.sessions = new Map();
+    this.mediaStore = new Map(); // sessionId -> Map<filename, { bytes, mimeType, etag }>
     this.deletedSessions = new Set();
     this.pendingPermissions = new Map();
     this.listeners = new Set();
@@ -987,7 +1028,8 @@ export class AcpBridge {
     } else if (kind === "user_message_chunk") {
       const rawText = extractText(update.content);
       const text = state.replaying ? rawText : stripRewindContextWrapper(rawText);
-      const image = normalizeImage(update.content);
+      const rawImage = normalizeImage(update.content);
+      const image = rawImage ? this._persistInlineMedia(sessionId, rawImage) : null;
       // Avoid duplicating a live prompt we already inserted optimistically.
       const recentlySent =
         !state.replaying &&
@@ -1004,7 +1046,8 @@ export class AcpBridge {
       if (text) this._appendTextOrImage(state, "thought", text, null);
     } else if (kind === "agent_message_chunk") {
       const text = extractText(update.content);
-      const image = normalizeImage(update.content);
+      const rawImage = normalizeImage(update.content);
+      const image = rawImage ? this._persistInlineMedia(sessionId, rawImage) : null;
       if (text || image) this._appendTextOrImage(state, "assistant", text, image);
     } else if (kind === "tool_call" || kind === "tool_call_update") {
       const toolCallId = update.toolCallId || "";
@@ -1128,7 +1171,123 @@ export class AcpBridge {
     return {};
   }
 
-  snapshot(state) {
+  _persistInlineMedia(sessionId, image) {
+    if (!image || typeof image.data !== "string" || !image.data) return image;
+    if (!sessionId || !/^[\w-]+$/.test(sessionId)) return image;
+
+    const mimeType =
+      typeof image.mimeType === "string" && image.mimeType.startsWith("image/")
+        ? image.mimeType
+        : "image/png";
+    let bytes;
+    try {
+      bytes = Buffer.from(image.data, "base64");
+    } catch {
+      return image;
+    }
+    if (!bytes || bytes.length === 0) return image;
+
+    const hash = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+    const ext = mimeToExt(mimeType);
+    const filename = `web_${hash}${ext}`;
+    const url = `/api/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(filename)}`;
+
+    let writtenToDisk = false;
+    if (this.brainRoot) {
+      try {
+        const mediaDir = path.join(this.brainRoot, sessionId, ".web_media");
+        const filePath = path.join(mediaDir, filename);
+        if (!fs.existsSync(filePath)) {
+          fs.mkdirSync(mediaDir, { recursive: true });
+          fs.writeFileSync(filePath, bytes);
+        }
+        writtenToDisk = true;
+      } catch {
+        writtenToDisk = false;
+      }
+    }
+
+    if (!writtenToDisk) {
+      let bucket = this.mediaStore.get(sessionId);
+      if (!bucket) {
+        bucket = new Map();
+        this.mediaStore.set(sessionId, bucket);
+      }
+      bucket.set(filename, {
+        bytes,
+        mimeType,
+        etag: `"${hash}"`,
+      });
+    }
+
+    return { url, mimeType, filename };
+  }
+
+  readSessionMedia(sessionId, filename) {
+    if (!/^[\w-]+$/.test(sessionId) || !/^[\w.-]+$/.test(filename) || filename.includes("..")) {
+      return null;
+    }
+    if (this.brainRoot) {
+      for (const subdir of [".user_uploaded", ".web_media"]) {
+        const filePath = path.join(this.brainRoot, sessionId, subdir, filename);
+        try {
+          const stat = fs.statSync(filePath);
+          if (stat.isFile()) {
+            return {
+              kind: "file",
+              filePath,
+              filename,
+              mimeType: guessImageMime(filename),
+              etag: `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`,
+            };
+          }
+        } catch {
+          // Try next location.
+        }
+      }
+    }
+    const mem = this.mediaStore.get(sessionId)?.get(filename);
+    if (mem) {
+      return {
+        kind: "memory",
+        bytes: mem.bytes,
+        filename,
+        mimeType: mem.mimeType || guessImageMime(filename),
+        etag: mem.etag,
+      };
+    }
+    return null;
+  }
+
+  _readMediaBytesForImage(fallbackSessionId, img) {
+    if (!img) return null;
+    let sid = fallbackSessionId;
+    let filename = typeof img.filename === "string" ? img.filename : "";
+    if (typeof img.url === "string") {
+      const m = img.url.match(/^\/api\/sessions\/([^/]+)\/media\/([^/]+)$/);
+      if (m) {
+        sid = decodeURIComponent(m[1]);
+        filename = decodeURIComponent(m[2]);
+      }
+    }
+    if (!sid || !filename) return null;
+    const found = this.readSessionMedia(sid, filename);
+    if (!found) return null;
+    if (found.kind === "memory") {
+      return { bytes: found.bytes, filename: found.filename, mimeType: found.mimeType };
+    }
+    try {
+      return { bytes: fs.readFileSync(found.filePath), filename: found.filename, mimeType: found.mimeType };
+    } catch {
+      return null;
+    }
+  }
+
+  snapshot(state, { limit = 0 } = {}) {
+    const totalMessages = state.messages.length;
+    const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(200, limit) : 0;
+    const startIndex = safeLimit > 0 ? Math.max(0, totalMessages - safeLimit) : 0;
+    const messages = safeLimit > 0 ? state.messages.slice(startIndex) : state.messages;
     return {
       sessionId: state.sessionId,
       cwd: state.cwd,
@@ -1139,8 +1298,46 @@ export class AcpBridge {
       availableCommands: state.availableCommands,
       usage: state.usage,
       plan: state.plan,
-      messages: state.messages,
+      messages,
+      totalMessages,
+      startIndex,
+      hasMore: startIndex > 0,
       pendingPermissions: state.pendingPermissions,
+    };
+  }
+
+  async getMessagesPage(sessionId, { before = null, limit = 40 } = {}) {
+    this._assertNotDeleted(sessionId);
+    await this.ensureStarted();
+    let state = this.sessions.get(sessionId);
+    if (!state?.loaded) {
+      await this.loadSession(sessionId);
+      state = this.sessions.get(sessionId);
+    }
+    const all = state?.messages || [];
+    const totalMessages = all.length;
+    const pageSize = Math.max(1, Math.min(200, Number.isInteger(limit) && limit > 0 ? limit : 40));
+
+    let endIndex = totalMessages;
+    if (before !== null && before !== undefined && before !== "") {
+      if (typeof before === "number" && Number.isFinite(before)) {
+        endIndex = Math.max(0, Math.min(totalMessages, Math.trunc(before)));
+      } else if (typeof before === "string" && /^\d+$/.test(before.trim())) {
+        endIndex = Math.max(0, Math.min(totalMessages, Number(before.trim())));
+      } else if (typeof before === "string") {
+        const idx = all.findIndex((m) => m.id === before);
+        endIndex = idx >= 0 ? idx : 0;
+      }
+    }
+
+    const startIndex = Math.max(0, endIndex - pageSize);
+    return {
+      sessionId,
+      messages: all.slice(startIndex, endIndex),
+      totalMessages,
+      startIndex,
+      endIndex,
+      hasMore: startIndex > 0,
     };
   }
 
@@ -1207,12 +1404,12 @@ export class AcpBridge {
     return this.snapshot(state);
   }
 
-  async loadSession(sessionId, { forceReload = false } = {}) {
+  async loadSession(sessionId, { forceReload = false, limit = 0 } = {}) {
     this._assertNotDeleted(sessionId);
     await this.ensureStarted();
     const existing = this.sessions.get(sessionId);
     if (existing?.loaded && (!forceReload || existing.running)) {
-      return this.snapshot(existing);
+      return this.snapshot(existing, { limit });
     }
 
     if (existing?.loaded && forceReload && !existing.running) {
@@ -1242,7 +1439,7 @@ export class AcpBridge {
       state.messages = hydrateMessagesWithTranscriptImages(state.messages, this.brainRoot, sessionId);
     }
 
-    return this.snapshot(state);
+    return this.snapshot(state, { limit });
   }
 
   async forkSession(sessionId) {
@@ -1284,6 +1481,7 @@ export class AcpBridge {
       }
     }
     this.sessions.delete(sessionId);
+    this.mediaStore.delete(sessionId);
 
     const { stdout, stderr, exitCode } = await runSubcommand([...this.cleanCommand, sessionId], {
       cwd: this.cwd,
@@ -1408,6 +1606,7 @@ export class AcpBridge {
       this.brainRoot,
       sessionId,
       newState.sessionId,
+      (sid, img) => this._readMediaBytesForImage(sid, img),
     );
 
     const rewindContext = buildRewindContext(copiedPriorMessages);
@@ -1438,18 +1637,13 @@ export class AcpBridge {
       if (img?.data) {
         draftImages.push({ mimeType: img.mimeType || "image/png", data: img.data, name: img.filename || "image" });
       } else {
-        const resolved = resolveMediaFilePath(this.brainRoot, sessionId, img);
-        if (resolved) {
-          try {
-            const buf = fs.readFileSync(resolved.filePath);
-            draftImages.push({
-              mimeType: img.mimeType || guessImageMime(resolved.filename),
-              data: buf.toString("base64"),
-              name: resolved.filename,
-            });
-          } catch {
-            // Skip missing media file on disk.
-          }
+        const media = this._readMediaBytesForImage(sessionId, img);
+        if (media?.bytes) {
+          draftImages.push({
+            mimeType: img.mimeType || media.mimeType || guessImageMime(media.filename),
+            data: media.bytes.toString("base64"),
+            name: media.filename,
+          });
         }
       }
     }
@@ -1499,7 +1693,7 @@ export class AcpBridge {
       if (img && typeof img.data === "string" && img.data.length > 0) {
         const mimeType = typeof img.mimeType === "string" && img.mimeType.startsWith("image/") ? img.mimeType : "image/png";
         blocks.push({ type: "image", data: img.data, mimeType });
-        cleanImages.push({ data: img.data, mimeType });
+        cleanImages.push(this._persistInlineMedia(sessionId, { data: img.data, mimeType }));
       }
     }
     const cleanText = typeof text === "string" ? text : "";

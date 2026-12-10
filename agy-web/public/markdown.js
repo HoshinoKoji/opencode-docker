@@ -266,7 +266,10 @@ const FILE_LINK_ICON =
   '<path d="M14 3v5h5"/>' +
   "</svg>";
 
-function createMarkedInstance(basePath = "") {
+export const LAZY_IMAGE_PLACEHOLDER =
+  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+function createMarkedInstance(basePath = "", { lazyImages = false } = {}) {
   const marked = new Marked({
     gfm: true,
     breaks: true,
@@ -384,12 +387,25 @@ function createMarkedInstance(basePath = "") {
         const rawHref = String(token.href || "").trim();
         const alt = escapeHtml(token.text || "");
         if (/^https?:\/\//i.test(rawHref)) {
+          if (lazyImages) {
+            return (
+              `<img class="md-inline-img lazy-img" src="${LAZY_IMAGE_PLACEHOLDER}"` +
+              ` data-lazy-src="${escapeHtml(rawHref)}" alt="${alt}" decoding="async">`
+            );
+          }
           return `<img class="md-inline-img" src="${escapeHtml(rawHref)}" alt="${alt}" loading="lazy">`;
         }
         const local = parseLocalFileHref(rawHref);
         if (!local) return alt;
         const rawUrl = buildRawFileUrlClient(local.path, basePath);
         const baseAttr = basePath ? ` data-file-base="${escapeHtml(basePath)}"` : "";
+        if (lazyImages) {
+          return (
+            `<img class="md-inline-img clickable lazy-img" src="${LAZY_IMAGE_PLACEHOLDER}"` +
+            ` data-lazy-src="${escapeHtml(rawUrl)}" alt="${alt}" decoding="async"` +
+            ` data-file-path="${escapeHtml(local.path)}"${baseAttr} title="点击查看图片：${escapeHtml(local.path)}">`
+          );
+        }
         return (
           `<img class="md-inline-img clickable" src="${escapeHtml(rawUrl)}" alt="${alt}" loading="lazy"` +
           ` data-file-path="${escapeHtml(local.path)}"${baseAttr} title="点击查看图片：${escapeHtml(local.path)}">`
@@ -402,6 +418,7 @@ function createMarkedInstance(basePath = "") {
 }
 
 const defaultMarked = createMarkedInstance("");
+const defaultLazyMarked = createMarkedInstance("", { lazyImages: true });
 
 const SANITIZE_CONFIG = {
   USE_PROFILES: { html: true, svg: true, mathMl: true },
@@ -409,7 +426,9 @@ const SANITIZE_CONFIG = {
     "target",
     "rel",
     "loading",
+    "decoding",
     "data-copy",
+    "data-lazy-src",
     "data-file-path",
     "data-file-base",
     "data-line-start",
@@ -421,7 +440,12 @@ export function renderMarkdown(raw, options = {}) {
   const src = String(raw || "");
   if (!src.trim()) return "";
   const basePath = typeof options?.basePath === "string" ? options.basePath : "";
-  const instance = basePath ? createMarkedInstance(basePath) : defaultMarked;
+  const lazyImages = Boolean(options?.lazyImages);
+  const instance = basePath
+    ? createMarkedInstance(basePath, { lazyImages })
+    : lazyImages
+      ? defaultLazyMarked
+      : defaultMarked;
   const rendered = instance.parse(src);
   if (DOMPurify && typeof DOMPurify.sanitize === "function") {
     return DOMPurify.sanitize(rendered, SANITIZE_CONFIG);

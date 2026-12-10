@@ -1,9 +1,20 @@
-import { escapeHtml, highlightCodeLines, renderMarkdown } from "./markdown.js";
+import { LAZY_IMAGE_PLACEHOLDER, escapeHtml, highlightCodeLines, renderMarkdown } from "./markdown.js";
+
+const MESSAGE_PAGE_SIZE = 30;
+const MAX_CONCURRENT_IMAGES = 4;
 
 const state = {
   sessions: [],
   currentSessionId: null,
   snapshot: null,
+  msgWindow: {
+    sessionId: null,
+    totalMessages: 0,
+    startIndex: 0,
+    hasMore: false,
+    loadingOlder: false,
+    bufferedOlder: [],
+  },
   quota: null,
   quotaLoading: false,
   quotaError: "",
@@ -2758,6 +2769,219 @@ function renderToolBody(body, item, info) {
   }
 }
 
+// Viewport-based on-demand image loader with bounded concurrency
+const imageLoader = (() => {
+  let observer = null;
+  let generation = 0;
+  const queued = new Set();
+  const inFlight = new Set();
+  const loadedUrls = new Set();
+
+  function rememberLoadedUrl(url) {
+    if (!url || url.startsWith("data:")) return;
+    loadedUrls.add(url);
+    if (loadedUrls.size > 400) {
+      const first = loadedUrls.values().next().value;
+      if (first) loadedUrls.delete(first);
+    }
+  }
+
+  function markImageLoaded(img) {
+    const src = img.dataset.lazySrc || "";
+    if (src) rememberLoadedUrl(src);
+    img.dataset.lazyState = "loaded";
+    img.classList.remove("lazy-img", "lazy-loading", "lazy-error");
+    img.classList.add("lazy-loaded");
+    if (observer) observer.unobserve(img);
+  }
+
+  function ensureObserver() {
+    if (observer || typeof IntersectionObserver === "undefined") return observer;
+    observer = new IntersectionObserver(
+      (entries) => {
+        let changed = false;
+        for (const entry of entries) {
+          const img = entry.target;
+          if (!img.isConnected || img.dataset.lazyState === "loaded") {
+            observer.unobserve(img);
+            queued.delete(img);
+            continue;
+          }
+          if (entry.isIntersecting) {
+            if (img.dataset.lazyState !== "loading" && img.dataset.lazyState !== "error") {
+              queued.add(img);
+              changed = true;
+            }
+          } else {
+            // Cancel queued (not yet started) images once scrolled out of viewport margin.
+            queued.delete(img);
+          }
+        }
+        if (changed) pump();
+      },
+      {
+        root: el.viewport,
+        rootMargin: "260px 0px",
+        threshold: 0.01,
+      },
+    );
+    return observer;
+  }
+
+  function pickClosestQueued() {
+    const vpRect = el.viewport.getBoundingClientRect();
+    // Bias slightly toward the lower part of the viewport so latest messages appear first.
+    const anchorY = vpRect.top + vpRect.height * 0.65;
+    let bestImg = null;
+    let bestDist = Infinity;
+    for (const img of queued) {
+      if (!img.isConnected || img.dataset.lazyState === "loaded" || img.dataset.lazyState === "loading") {
+        queued.delete(img);
+        continue;
+      }
+      const rect = img.getBoundingClientRect();
+      const centerY = rect.top + rect.height / 2;
+      const dist = Math.abs(centerY - anchorY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestImg = img;
+      }
+    }
+    return bestImg;
+  }
+
+  function startLoad(img, gen) {
+    const targetSrc = img.dataset.lazySrc;
+    if (!targetSrc) return;
+    queued.delete(img);
+    inFlight.add(img);
+    img.dataset.lazyState = "loading";
+    img.classList.add("lazy-loading");
+    img.classList.remove("lazy-error");
+
+    const cleanup = () => {
+      img.onload = null;
+      img.onerror = null;
+      inFlight.delete(img);
+    };
+
+    img.onload = () => {
+      cleanup();
+      if (gen !== generation) return;
+      markImageLoaded(img);
+      if (state.autoScroll && img.isConnected) {
+        scrollToBottom(false);
+      }
+      pump();
+    };
+
+    img.onerror = () => {
+      cleanup();
+      if (gen !== generation) return;
+      img.dataset.lazyState = "error";
+      img.classList.remove("lazy-loading");
+      img.classList.add("lazy-error");
+      img.title = "图片加载失败，点击重试";
+      pump();
+    };
+
+    img.decoding = "async";
+    img.src = targetSrc;
+    // Handle synchronous browser cache hits cleanly.
+    if (img.complete && img.naturalWidth > 0 && img.currentSrc === targetSrc) {
+      img.onload?.();
+    }
+  }
+
+  function pump() {
+    const gen = generation;
+    while (inFlight.size < MAX_CONCURRENT_IMAGES && queued.size > 0) {
+      const next = pickClosestQueued();
+      if (!next) break;
+      startLoad(next, gen);
+    }
+  }
+
+  return {
+    reset() {
+      generation++;
+      queued.clear();
+      inFlight.clear();
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+    },
+    isKnownLoaded(url) {
+      return Boolean(url && loadedUrls.has(url));
+    },
+    hydrateCached(root) {
+      if (!root) return;
+      const imgs = root.querySelectorAll("img[data-lazy-src]");
+      for (const img of imgs) {
+        const src = img.dataset.lazySrc;
+        if (src && loadedUrls.has(src)) {
+          img.decoding = "async";
+          img.src = src;
+          img.dataset.lazyState = "loaded";
+          img.classList.remove("lazy-img", "lazy-loading", "lazy-error");
+          img.classList.add("lazy-loaded");
+        }
+      }
+    },
+    observeContainer(root) {
+      if (!root) return;
+      const imgs = root.querySelectorAll("img[data-lazy-src]");
+      if (!imgs.length) return;
+      const obs = ensureObserver();
+      let directQueue = false;
+      for (const img of imgs) {
+        if (img.dataset.lazyState === "loaded" || img.dataset.lazyState === "loading") continue;
+        const src = img.dataset.lazySrc;
+        if (src && loadedUrls.has(src)) {
+          img.decoding = "async";
+          img.src = src;
+          markImageLoaded(img);
+          continue;
+        }
+        if (obs) {
+          obs.observe(img);
+        } else {
+          queued.add(img);
+          directQueue = true;
+        }
+      }
+      if (directQueue) pump();
+    },
+    loadNow(img) {
+      if (!img || !img.dataset.lazySrc) return;
+      if (img.dataset.lazyState === "loading") return;
+      startLoad(img, generation);
+    },
+  };
+})();
+
+let suppressAutoLoadOlder = false;
+let suppressImageObserve = false;
+
+function buildLazyImageEl({ src, alt = "attachment", title = "点击查看大图", eager = false }) {
+  const imageEl = document.createElement("img");
+  imageEl.alt = alt;
+  imageEl.title = title;
+  imageEl.decoding = "async";
+  if (eager || imageLoader.isKnownLoaded(src)) {
+    imageEl.src = src;
+    imageEl.className = "clickable lazy-loaded";
+    imageEl.dataset.lazySrc = src;
+    imageEl.dataset.lazyState = "loaded";
+  } else {
+    imageEl.src = LAZY_IMAGE_PLACEHOLDER;
+    imageEl.dataset.lazySrc = src;
+    imageEl.className = "clickable lazy-img";
+  }
+  return imageEl;
+}
+
 // Messages rendering (incremental updates per item ID)
 function syncUserMeta(wrap, item) {
   let meta = wrap.querySelector(".msg-user-actions");
@@ -2816,13 +3040,15 @@ function updateItemElement(wrap, item) {
     if (Array.isArray(item.images) && item.images.length) {
       const strip = document.createElement("div");
       strip.className = "msg-images";
+      const isOptimistic = item.id === "__optimistic__";
       for (const img of item.images) {
-        const imageEl = document.createElement("img");
-        imageEl.src = img.url ? img.url : `data:${img.mimeType || "image/png"};base64,${img.data}`;
-        imageEl.alt = "attachment";
-        imageEl.className = "clickable";
-        imageEl.title = "点击查看大图";
-        imageEl.loading = "lazy";
+        const src = img.url ? img.url : `data:${img.mimeType || "image/png"};base64,${img.data}`;
+        const imageEl = buildLazyImageEl({
+          src,
+          alt: img.filename || "attachment",
+          title: "点击查看大图",
+          eager: isOptimistic,
+        });
         strip.appendChild(imageEl);
       }
       bubble.appendChild(strip);
@@ -2834,6 +3060,7 @@ function updateItemElement(wrap, item) {
     }
     bubble.dataset.rendered = "1";
     syncUserMeta(wrap, item);
+    if (!suppressImageObserve) imageLoader.observeContainer(wrap);
     return;
   }
 
@@ -2851,7 +3078,9 @@ function updateItemElement(wrap, item) {
       wrap.appendChild(body);
     }
     body.classList.toggle("streaming", Boolean(item.streaming));
-    body.innerHTML = renderMarkdown(item.text || "");
+    body.innerHTML = renderMarkdown(item.text || "", { lazyImages: true });
+    imageLoader.hydrateCached(body);
+    if (!suppressImageObserve) imageLoader.observeContainer(body);
 
     const label = formatMessageTime(item.timestamp);
     const showCopy = !item.streaming && Boolean((item.text || "").trim());
@@ -2966,22 +3195,220 @@ function updateItemElement(wrap, item) {
   }
 }
 
+function applySessionSnapshot(snapshot) {
+  if (!snapshot) {
+    state.snapshot = null;
+    state.msgWindow = {
+      sessionId: null,
+      totalMessages: 0,
+      startIndex: 0,
+      hasMore: false,
+      loadingOlder: false,
+      bufferedOlder: [],
+    };
+    return;
+  }
+
+  const rawMsgs = Array.isArray(snapshot.messages) ? snapshot.messages : [];
+  const backendPaginated = typeof snapshot.hasMore === "boolean" && Number.isInteger(snapshot.startIndex);
+
+  if (backendPaginated) {
+    state.snapshot = { ...snapshot, messages: [...rawMsgs] };
+    state.msgWindow = {
+      sessionId: snapshot.sessionId,
+      totalMessages: Number.isInteger(snapshot.totalMessages) ? snapshot.totalMessages : rawMsgs.length,
+      startIndex: snapshot.startIndex,
+      hasMore: snapshot.hasMore,
+      loadingOlder: false,
+      bufferedOlder: [],
+    };
+    return;
+  }
+
+  // Fallback for an un-restarted server returning full history: keep a local
+  // window of the latest MESSAGE_PAGE_SIZE messages and reveal older ones on demand.
+  if (rawMsgs.length > MESSAGE_PAGE_SIZE) {
+    const splitAt = rawMsgs.length - MESSAGE_PAGE_SIZE;
+    state.snapshot = { ...snapshot, messages: rawMsgs.slice(splitAt) };
+    state.msgWindow = {
+      sessionId: snapshot.sessionId,
+      totalMessages: rawMsgs.length,
+      startIndex: splitAt,
+      hasMore: true,
+      loadingOlder: false,
+      bufferedOlder: rawMsgs.slice(0, splitAt),
+    };
+  } else {
+    state.snapshot = { ...snapshot, messages: [...rawMsgs] };
+    state.msgWindow = {
+      sessionId: snapshot.sessionId,
+      totalMessages: rawMsgs.length,
+      startIndex: 0,
+      hasMore: false,
+      loadingOlder: false,
+      bufferedOlder: [],
+    };
+  }
+}
+
+function renderHistoryLoader() {
+  let bar = document.getElementById("history-loader");
+  const win = state.msgWindow;
+  if (!win.hasMore || !state.snapshot?.messages?.length) {
+    if (bar) bar.remove();
+    return null;
+  }
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "history-loader";
+    bar.className = "history-loader";
+    el.messages.prepend(bar);
+  }
+  const remaining = Math.max(1, win.startIndex);
+  if (win.loadingOlder) {
+    bar.innerHTML =
+      '<div class="history-loader-status"><span class="spinner"></span><span>正在加载更早消息…</span></div>';
+  } else {
+    bar.innerHTML =
+      `<button type="button" class="history-loader-btn">↑ 加载更早消息（还有 ${remaining} 条）</button>`;
+    bar.querySelector(".history-loader-btn")?.addEventListener("click", () => {
+      loadOlderMessages();
+    });
+  }
+  return bar;
+}
+
+async function loadOlderMessages() {
+  const win = state.msgWindow;
+  const sessionId = state.currentSessionId;
+  if (!sessionId || !state.snapshot || !win.hasMore || win.loadingOlder) return;
+  if (win.sessionId !== sessionId) return;
+
+  win.loadingOlder = true;
+  renderHistoryLoader();
+
+  try {
+    let olderMsgs = [];
+    let nextStartIndex = 0;
+    let nextHasMore = false;
+
+    if (win.bufferedOlder.length > 0) {
+      const takeStart = Math.max(0, win.bufferedOlder.length - MESSAGE_PAGE_SIZE);
+      olderMsgs = win.bufferedOlder.slice(takeStart);
+      win.bufferedOlder = win.bufferedOlder.slice(0, takeStart);
+      nextStartIndex = win.bufferedOlder.length;
+      nextHasMore = nextStartIndex > 0;
+    } else {
+      const qs = new URLSearchParams({
+        before: String(win.startIndex),
+        limit: String(MESSAGE_PAGE_SIZE),
+      });
+      const page = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?${qs.toString()}`);
+      if (state.currentSessionId !== sessionId || state.msgWindow.sessionId !== sessionId) return;
+      olderMsgs = Array.isArray(page.messages) ? page.messages : [];
+      nextStartIndex = Number.isInteger(page.startIndex) ? page.startIndex : 0;
+      nextHasMore = Boolean(page.hasMore) && olderMsgs.length > 0;
+      if (Number.isInteger(page.totalMessages)) {
+        win.totalMessages = Math.max(win.totalMessages, page.totalMessages);
+      }
+    }
+
+    const existingIds = new Set((state.snapshot.messages || []).map((m) => m.id));
+    const uniqueOlder = olderMsgs.filter((m) => m && m.id && !existingIds.has(m.id));
+
+    win.startIndex = nextStartIndex;
+    win.hasMore = nextHasMore;
+    win.loadingOlder = false;
+
+    if (!uniqueOlder.length) {
+      renderHistoryLoader();
+      return;
+    }
+
+    // Preserve exact reading anchor while prepending older nodes.
+    suppressAutoLoadOlder = true;
+    const prevScrollHeight = el.viewport.scrollHeight;
+    const prevScrollTop = el.viewport.scrollTop;
+
+    state.snapshot.messages = [...uniqueOlder, ...state.snapshot.messages];
+
+    const frag = document.createDocumentFragment();
+    const insertedNodes = [];
+    suppressImageObserve = true;
+    try {
+      for (const item of uniqueOlder) {
+        const node = buildItemElement(item);
+        insertedNodes.push(node);
+        frag.appendChild(node);
+      }
+    } finally {
+      suppressImageObserve = false;
+    }
+
+    const loaderEl = renderHistoryLoader();
+    if (loaderEl) {
+      loaderEl.after(frag);
+    } else {
+      el.messages.prepend(frag);
+    }
+
+    const heightDelta = el.viewport.scrollHeight - prevScrollHeight;
+    el.viewport.scrollTop = Math.max(0, prevScrollTop + heightDelta);
+
+    for (const node of insertedNodes) {
+      imageLoader.observeContainer(node);
+    }
+    requestAnimationFrame(() => {
+      suppressAutoLoadOlder = false;
+    });
+  } catch (err) {
+    win.loadingOlder = false;
+    renderHistoryLoader();
+    showToast(`加载历史消息失败：${err.message}`);
+  }
+}
+
 function renderAllMessages() {
   const msgs = state.snapshot?.messages || [];
+  suppressAutoLoadOlder = true;
+  imageLoader.reset();
   el.messages.innerHTML = "";
   if (!msgs.length) {
     el.messages.innerHTML =
       '<div class="empty-state"><h2>局域网直连已就绪</h2>' +
       "<p>发条消息开始聊，或者点左上角切回你电脑终端里聊一半的会话。</p></div>";
+    suppressAutoLoadOlder = false;
     return;
   }
-  for (const item of msgs) {
-    el.messages.appendChild(buildItemElement(item));
+
+  const frag = document.createDocumentFragment();
+  suppressImageObserve = true;
+  try {
+    for (const item of msgs) {
+      frag.appendChild(buildItemElement(item));
+    }
+  } finally {
+    suppressImageObserve = false;
   }
+
+  renderHistoryLoader();
+  el.messages.appendChild(frag);
   if (state.snapshot?.running) {
     setLiveStatus("正在生成回复…");
   }
-  scrollToBottom(true);
+
+  // Jump straight to the bottom synchronously BEFORE observing lazy images,
+  // so only images near the bottom viewport are requested on session open.
+  state.autoScroll = true;
+  el.viewport.scrollTop = el.viewport.scrollHeight;
+  el.scrollBottomBtn.hidden = true;
+  imageLoader.observeContainer(el.messages);
+
+  requestAnimationFrame(() => {
+    el.viewport.scrollTop = el.viewport.scrollHeight;
+    el.scrollBottomBtn.hidden = true;
+    suppressAutoLoadOlder = false;
+  });
 }
 
 function upsertMessageItem(item) {
@@ -2995,6 +3422,7 @@ function upsertMessageItem(item) {
     list[idx] = item;
   } else {
     list.push(item);
+    state.msgWindow.totalMessages = Math.max(state.msgWindow.totalMessages + 1, list.length);
   }
 
   let node = el.messages.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`);
@@ -3117,10 +3545,11 @@ async function selectSession(sessionId, { reload = false } = {}) {
   subscribeWs(sessionId, { silent: true });
 
   try {
-    const query = reload ? "?reload=1" : "";
-    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}${query}`);
+    const qs = new URLSearchParams({ limit: String(MESSAGE_PAGE_SIZE) });
+    if (reload) qs.set("reload", "1");
+    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}?${qs.toString()}`);
     if (state.currentSessionId !== sessionId) return;
-    state.snapshot = data.snapshot;
+    applySessionSnapshot(data.snapshot);
     state.activity = data.activity || null;
     renderHeaderMeta();
     renderPlan();
@@ -3136,14 +3565,14 @@ async function selectSession(sessionId, { reload = false } = {}) {
 async function createNewSession() {
   try {
     const data = await api("/api/sessions", { method: "POST", body: JSON.stringify({}) });
-    state.snapshot = data.snapshot;
+    applySessionSnapshot(data.snapshot);
     state.activity = null;
     closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
     loadDismissedDocksForSession(state.currentSessionId);
     localStorage.setItem("agy_web_last_session", state.currentSessionId);
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
-    subscribeWs(state.currentSessionId);
+    subscribeWs(state.currentSessionId, { silent: true });
     renderHeaderMeta();
     renderPlan();
     renderActivityDock();
@@ -3207,7 +3636,7 @@ async function forkCurrentSession() {
     const data = await api(`/api/sessions/${encodeURIComponent(state.currentSessionId)}/fork`, {
       method: "POST",
     });
-    state.snapshot = data.snapshot;
+    applySessionSnapshot(data.snapshot);
     state.activity = null;
     closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
@@ -3247,7 +3676,7 @@ async function rewindToMessage(messageId) {
       method: "POST",
       body: JSON.stringify({ messageId }),
     });
-    state.snapshot = data.snapshot;
+    applySessionSnapshot(data.snapshot);
     state.activity = null;
     closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
@@ -3646,7 +4075,7 @@ function setWsStatus(status) {
 
 function subscribeWs(sessionId, { silent = false } = {}) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN && sessionId) {
-    state.ws.send(JSON.stringify({ type: "subscribe", sessionId, silent }));
+    state.ws.send(JSON.stringify({ type: "subscribe", sessionId, silent, limit: MESSAGE_PAGE_SIZE }));
   }
 }
 
@@ -3666,7 +4095,9 @@ function connectWs() {
     state.wsConnected = true;
     state.reconnectAttempt = 0;
     setWsStatus("connected");
-    if (state.currentSessionId) subscribeWs(state.currentSessionId);
+    if (state.currentSessionId) {
+      subscribeWs(state.currentSessionId, { silent: true });
+    }
     if (wasReconnect) {
       refreshSessions().catch(() => {});
       if (state.currentSessionId) selectSession(state.currentSessionId).catch(() => {});
@@ -3736,7 +4167,7 @@ function handleWsMessage(msg) {
   }
 
   if (msg.type === "session_snapshot" && msg.snapshot?.sessionId === state.currentSessionId) {
-    state.snapshot = msg.snapshot;
+    applySessionSnapshot(msg.snapshot);
     renderHeaderMeta();
     renderPlan();
     renderAllMessages();
@@ -3790,10 +4221,20 @@ function handleWsMessage(msg) {
       if (bubble) {
         bubble.classList.remove("optimistic");
         bubble.querySelector(".msg-upload-status")?.remove();
+        // Attach server media URLs for Lightbox/download without replacing decoded <img> src.
+        const domImgs = bubble.querySelectorAll(".msg-images img");
+        const srvImgs = Array.isArray(msg.userItem.images) ? msg.userItem.images : [];
+        domImgs.forEach((imgEl, i) => {
+          const srvUrl = srvImgs[i]?.url;
+          if (srvUrl) imgEl.dataset.fullUrl = srvUrl;
+        });
       }
       syncUserMeta(optNode, msg.userItem);
       const list = state.snapshot.messages;
-      if (!list.some((m) => m.id === msg.userItem.id)) list.push(msg.userItem);
+      if (!list.some((m) => m.id === msg.userItem.id)) {
+        list.push(msg.userItem);
+        state.msgWindow.totalMessages = Math.max(state.msgWindow.totalMessages + 1, list.length);
+      }
     } else {
       removeOptimisticBubble();
       if (msg.userItem) upsertMessageItem(msg.userItem);
@@ -4202,6 +4643,15 @@ document.addEventListener("keydown", (ev) => {
 el.viewport.addEventListener("scroll", () => {
   state.autoScroll = isNearBottom();
   el.scrollBottomBtn.hidden = state.autoScroll;
+  if (
+    !suppressAutoLoadOlder &&
+    state.msgWindow.hasMore &&
+    !state.msgWindow.loadingOlder &&
+    el.viewport.scrollHeight > el.viewport.clientHeight + 80 &&
+    el.viewport.scrollTop < 220
+  ) {
+    loadOlderMessages();
+  }
 });
 el.scrollBottomBtn.addEventListener("click", () => {
   state.autoScroll = true;
@@ -4224,13 +4674,23 @@ el.messages.addEventListener("click", async (ev) => {
 
   const clickableImg = ev.target.closest(".msg-images img, img.md-inline-img");
   if (clickableImg) {
+    if (clickableImg.classList.contains("lazy-error")) {
+      imageLoader.loadNow(clickableImg);
+      return;
+    }
     const filePath = clickableImg.dataset.filePath || "";
+    const resolvedSrc =
+      clickableImg.dataset.fullUrl ||
+      clickableImg.dataset.lazySrc ||
+      clickableImg.currentSrc ||
+      clickableImg.src;
+    if (!resolvedSrc || resolvedSrc === LAZY_IMAGE_PLACEHOLDER) return;
     openLightbox({
-      src: clickableImg.currentSrc || clickableImg.src,
+      src: resolvedSrc,
       caption: clickableImg.alt && clickableImg.alt !== "attachment" ? clickableImg.alt : (filePath || "图片预览"),
       downloadUrl: filePath
         ? `/api/files/raw?path=${encodeURIComponent(filePath)}&download=1`
-        : (clickableImg.currentSrc || clickableImg.src),
+        : resolvedSrc,
     });
     return;
   }

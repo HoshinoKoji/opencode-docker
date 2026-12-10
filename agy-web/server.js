@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -119,6 +120,25 @@ function jsonResponse(data, { status = 200, setCookie = null } = {}) {
   };
   if (setCookie) headers["Set-Cookie"] = setCookie;
   return new Response(JSON.stringify(data), { status, headers });
+}
+
+function parseLimitParam(raw, max = 200) {
+  if (raw === null || raw === undefined || raw === "") return 0;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) return 0;
+  return Math.min(max, n);
+}
+
+function etagMatches(req, etag) {
+  if (!etag) return false;
+  const header = req.headers.get("if-none-match");
+  if (!header) return false;
+  const normalize = (v) => v.trim().replace(/^W\//, "");
+  const target = normalize(etag);
+  return header
+    .split(",")
+    .map((part) => part.trim())
+    .some((part) => part === "*" || normalize(part) === target);
 }
 
 async function readJsonBody(req) {
@@ -382,7 +402,8 @@ export function startAgyWeb(options = {}) {
             if (!msg.silent) {
               const state = bridge.sessions.get(ws.data.sessionId);
               if (state?.loaded) {
-                ws.send(JSON.stringify({ type: "session_snapshot", snapshot: bridge.snapshot(state) }));
+                const limit = parseLimitParam(msg.limit);
+                ws.send(JSON.stringify({ type: "session_snapshot", snapshot: bridge.snapshot(state, { limit }) }));
               }
             }
             const activity = readSessionActivity(brainRoot, ws.data.sessionId);
@@ -478,12 +499,19 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
       basePath,
       restrictToRoots,
     });
-    const file = Bun.file(info.realPath);
+    let etag = "";
+    try {
+      const stat = fs.statSync(info.realPath);
+      etag = `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`;
+    } catch {
+      etag = "";
+    }
     const headers = {
       ...BASE_HEADERS,
       "Content-Type": info.mimeType,
       "Cache-Control": "private, no-cache",
     };
+    if (etag) headers["ETag"] = etag;
     if (info.sandboxInline) {
       headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox";
     }
@@ -492,6 +520,10 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
       headers["Content-Disposition"] = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(info.name)}`;
     }
     if (setCookie) headers["Set-Cookie"] = setCookie;
+    if (!download && etag && etagMatches(req, etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    const file = Bun.file(info.realPath);
     return new Response(file, { headers });
   }
 
@@ -499,30 +531,24 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
   if (mediaMatch && (method === "GET" || method === "HEAD")) {
     const sessionId = decodeURIComponent(mediaMatch[1]);
     const filename = decodeURIComponent(mediaMatch[2]);
-    if (!/^[\w-]+$/.test(sessionId) || !/^[\w.-]+$/.test(filename) || filename.includes("..")) {
+    const media = bridge.readSessionMedia(sessionId, filename);
+    if (!media) {
       return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
     }
-    const filePath = path.join(brainRoot, sessionId, ".user_uploaded", filename);
-    const file = Bun.file(filePath);
-    if (!(await file.exists())) {
-      return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
-    }
-    const ext = path.extname(filename).toLowerCase();
-    const contentType =
-      ext === ".jpg" || ext === ".jpeg"
-        ? "image/jpeg"
-        : ext === ".gif"
-          ? "image/gif"
-          : ext === ".webp"
-            ? "image/webp"
-            : "image/png";
     const headers = {
       ...BASE_HEADERS,
-      "Content-Type": contentType,
+      "Content-Type": media.mimeType,
       "Cache-Control": "private, max-age=86400",
     };
+    if (media.etag) headers["ETag"] = media.etag;
     if (setCookie) headers["Set-Cookie"] = setCookie;
-    return new Response(file, { headers });
+    if (media.etag && etagMatches(req, media.etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    if (media.kind === "memory") {
+      return new Response(method === "HEAD" ? null : media.bytes, { headers });
+    }
+    return new Response(Bun.file(media.filePath), { headers });
   }
 
   if (pathname === "/api/health" && method === "GET") {
@@ -576,16 +602,23 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
     return jsonResponse(detail, { setCookie });
   }
 
-  const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(fork|rewind|config|prompt|cancel|activity))?$/);
+  const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(fork|rewind|config|prompt|cancel|activity|messages))?$/);
   if (sessionMatch) {
     const sessionId = decodeURIComponent(sessionMatch[1]);
     const action = sessionMatch[2] || "";
 
     if (!action && method === "GET") {
       const forceReload = url.searchParams.get("reload") === "1";
-      const snapshot = await bridge.loadSession(sessionId, { forceReload });
+      const limit = parseLimitParam(url.searchParams.get("limit"));
+      const snapshot = await bridge.loadSession(sessionId, { forceReload, limit });
       const activity = readSessionActivity(brainRoot, sessionId);
       return jsonResponse({ snapshot, activity }, { setCookie });
+    }
+    if (action === "messages" && method === "GET") {
+      const before = url.searchParams.get("before");
+      const limit = parseLimitParam(url.searchParams.get("limit")) || 40;
+      const page = await bridge.getMessagesPage(sessionId, { before, limit });
+      return jsonResponse(page, { setCookie });
     }
     if (action === "activity" && method === "GET") {
       const activity = readSessionActivity(brainRoot, sessionId);
