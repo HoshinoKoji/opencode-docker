@@ -7,6 +7,8 @@ const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const QUOTA_CACHE_TTL_MS = 30_000;
 const REWIND_CTX_START = "<!-- agy-web-rewind-context -->";
 const REWIND_CTX_END = "<!-- /agy-web-rewind-context -->";
+const MEDIA_META_START = "<!-- agy-web-media-meta:";
+const MEDIA_META_END = "<!-- /agy-web-media-meta -->";
 const REWIND_MEDIA_RE = /<!--\s*agy-web-media:\s*(\[[\s\S]*?\])\s*-->/;
 const REWIND_TS_RE = /<!--\s*agy-web-ts:\s*([^\s>]+)\s*-->/;
 const MAX_REWIND_CONTEXT_CHARS = 24_000;
@@ -154,6 +156,77 @@ function stripRewindContextWrapper(text) {
     return trimmed.slice(end + REWIND_CTX_END.length).replace(/^\s+/, "");
   }
   return text;
+}
+
+function extractMediaMetaWrapper(text) {
+  if (typeof text !== "string") return { found: false, text: "", displayFiles: [] };
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(MEDIA_META_START)) {
+    return { found: false, text, displayFiles: [] };
+  }
+  const endIdx = trimmed.indexOf(MEDIA_META_END);
+  if (endIdx < 0) {
+    return { found: false, text, displayFiles: [] };
+  }
+  const openCloseIdx = trimmed.indexOf("-->", MEDIA_META_START.length);
+  let displayFiles = [];
+  if (openCloseIdx > MEDIA_META_START.length && openCloseIdx <= endIdx) {
+    const rawJson = trimmed.slice(MEDIA_META_START.length, openCloseIdx).trim();
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (Array.isArray(parsed?.displayFiles)) {
+        displayFiles = parsed.displayFiles.filter(
+          (f) => typeof f === "string" && /^[\w.-]+$/.test(f) && !f.includes(".."),
+        );
+      }
+    } catch {
+      displayFiles = [];
+    }
+  }
+  const remainder = trimmed.slice(endIdx + MEDIA_META_END.length).replace(/^\s+/, "");
+  return { found: true, text: remainder, displayFiles };
+}
+
+function stripPromptWrappers(text) {
+  const afterRewind = stripRewindContextWrapper(text);
+  const meta = extractMediaMetaWrapper(afterRewind);
+  const cleaned = meta.found ? meta.text : afterRewind;
+  return cleaned === "(见附带图片)" ? "" : cleaned;
+}
+
+function buildMediaMetaBlock(displayFiles, storyboards) {
+  const safeFiles = displayFiles.filter((f) => typeof f === "string" && /^[\w.-]+$/.test(f) && !f.includes(".."));
+  const lines = [`${MEDIA_META_START} ${JSON.stringify({ displayFiles: safeFiles })} -->`];
+  for (const sb of storyboards) {
+    const durPart = Number.isFinite(sb.durationSec) && sb.durationSec > 0 ? `（约 ${sb.durationSec.toFixed(1)} 秒）` : "";
+    const gridPart = sb.cols && sb.rows ? `${sb.cols}×${sb.rows} ` : "";
+    lines.push(
+      `[动图抽帧说明：第 ${sb.index} 张附带图片原为 ${sb.frameCount} 帧${durPart}的动态 GIF，已按时间顺序从左到右、从上到下均匀抽取 ${sb.sampledCount} 帧拼为 ${gridPart}网格供理解完整动态过程。]`,
+    );
+  }
+  lines.push(MEDIA_META_END);
+  return `${lines.join("\n")}\n\n`;
+}
+
+export function normalizeMediaMetaMessages(messages, sessionId = "") {
+  const validSid = typeof sessionId === "string" && /^[\w-]+$/.test(sessionId);
+  return messages.map((item) => {
+    if (item?.type !== "user" || typeof item.text !== "string") return item;
+    const extracted = extractMediaMetaWrapper(item.text);
+    if (!extracted.found) return item;
+    const next = {
+      ...item,
+      text: extracted.text === "(见附带图片)" ? "" : extracted.text,
+    };
+    if (validSid && extracted.displayFiles.length > 0 && (!Array.isArray(item.images) || item.images.length === 0)) {
+      next.images = extracted.displayFiles.map((filename) => ({
+        url: `/api/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(filename)}`,
+        mimeType: guessImageMime(filename),
+        filename,
+      }));
+    }
+    return next;
+  });
 }
 
 export function expandRewindContextMessages(messages, sessionId = "") {
@@ -428,14 +501,22 @@ function parseTranscriptTurns(brainRoot, sessionId) {
     if (entry?.type === "USER_INPUT" && typeof entry.content === "string") {
       const reqMatch = entry.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
       const rawText = reqMatch ? reqMatch[1].trim() : "";
-      const stripped = stripRewindContextWrapper(rawText);
+      const afterRewind = stripRewindContextWrapper(rawText);
+      const mediaMeta = extractMediaMetaWrapper(afterRewind);
+      const stripped = mediaMeta.found ? mediaMeta.text : afterRewind;
       const text = stripped === "(见附带图片)" ? "" : stripped;
       const mediaRegex = /\/\.user_uploaded\/([\w.-]+)/g;
-      const files = [];
+      const uploadedFiles = [];
       let m;
       while ((m = mediaRegex.exec(entry.content)) !== null) {
-        files.push(m[1]);
+        uploadedFiles.push(m[1]);
       }
+      const validDisplayFiles = mediaMeta.displayFiles.filter((f) => {
+        const wm = path.join(brainRoot, sessionId, ".web_media", f);
+        const uu = path.join(brainRoot, sessionId, ".user_uploaded", f);
+        return fs.existsSync(wm) || fs.existsSync(uu);
+      });
+      const files = validDisplayFiles.length > 0 ? validDisplayFiles : uploadedFiles;
       currentTurn = {
         stepIndex: entry.step_index ?? turns.length,
         createdAt,
@@ -520,6 +601,30 @@ export function hydrateMessagesWithTranscriptImages(messages, brainRoot, session
         searchFrom = foundIdx + 1;
       }
     } else if (turn.files.length > 0) {
+      let existingImageOnlyIdx = -1;
+      for (let i = searchFrom; i < out.length; i++) {
+        if (out[i].type === "user") {
+          const isEmptyText = !(out[i].text || "").trim();
+          const msgFiles = Array.isArray(out[i].images)
+            ? out[i].images.map((img) => img?.filename).filter(Boolean)
+            : [];
+          const sameFiles =
+            msgFiles.length === turn.files.length && msgFiles.every((f, idx) => f === turn.files[idx]);
+          if (isEmptyText && sameFiles) {
+            existingImageOnlyIdx = i;
+          }
+          break;
+        }
+      }
+      if (existingImageOnlyIdx >= 0) {
+        if (turn.createdAt) {
+          out[existingImageOnlyIdx] = { ...out[existingImageOnlyIdx], timestamp: turn.createdAt };
+        }
+        anchors.push({ turn, userIdx: existingImageOnlyIdx });
+        searchFrom = existingImageOnlyIdx + 1;
+        continue;
+      }
+
       let insertAt = searchFrom;
       if (anchors.length > 0) {
         // Advance past the previous turn's assistant reply before inserting an image-only user bubble.
@@ -1027,7 +1132,7 @@ export class AcpBridge {
       planUpdated = true;
     } else if (kind === "user_message_chunk") {
       const rawText = extractText(update.content);
-      const text = state.replaying ? rawText : stripRewindContextWrapper(rawText);
+      const text = state.replaying ? rawText : stripPromptWrappers(rawText);
       const rawImage = normalizeImage(update.content);
       const image = rawImage ? this._persistInlineMedia(sessionId, rawImage) : null;
       // Avoid duplicating a live prompt we already inserted optimistically.
@@ -1436,6 +1541,7 @@ export class AcpBridge {
       state.replaying = false;
       finalizeStreamingItems(state.messages);
       state.messages = expandRewindContextMessages(state.messages, sessionId);
+      state.messages = normalizeMediaMetaMessages(state.messages, sessionId);
       state.messages = hydrateMessagesWithTranscriptImages(state.messages, this.brainRoot, sessionId);
     }
 
@@ -1689,18 +1795,47 @@ export class AcpBridge {
 
     const blocks = [];
     const cleanImages = [];
+    const displayFiles = [];
+    const storyboards = [];
+    let imgIdx = 0;
     for (const img of Array.isArray(images) ? images : []) {
       if (img && typeof img.data === "string" && img.data.length > 0) {
+        imgIdx++;
         const mimeType = typeof img.mimeType === "string" && img.mimeType.startsWith("image/") ? img.mimeType : "image/png";
-        blocks.push({ type: "image", data: img.data, mimeType });
-        cleanImages.push(this._persistInlineMedia(sessionId, { data: img.data, mimeType }));
+        const persisted = this._persistInlineMedia(sessionId, { data: img.data, mimeType });
+        cleanImages.push(persisted);
+        if (persisted?.filename) {
+          displayFiles.push(persisted.filename);
+        }
+        const mi = img.modelImage;
+        if (
+          mi &&
+          typeof mi.data === "string" &&
+          mi.data.length > 0 &&
+          typeof mi.mimeType === "string" &&
+          mi.mimeType.startsWith("image/")
+        ) {
+          blocks.push({ type: "image", data: mi.data, mimeType: mi.mimeType });
+          storyboards.push({
+            index: imgIdx,
+            frameCount: Math.max(2, Math.floor(Number(mi.frameCount) || 2)),
+            sampledCount: Math.max(2, Math.floor(Number(mi.sampledCount) || 2)),
+            durationSec: Number(mi.durationSec),
+            cols: Math.max(1, Math.floor(Number(mi.cols) || 0)),
+            rows: Math.max(1, Math.floor(Number(mi.rows) || 0)),
+          });
+        } else {
+          blocks.push({ type: "image", data: img.data, mimeType });
+        }
       }
     }
     const cleanText = typeof text === "string" ? text : "";
     const rewindPrefix = state.pendingRewindContext || "";
-    const promptText = rewindPrefix
-      ? `${rewindPrefix}${cleanText.trim() ? cleanText : "(见附带图片)"}`
-      : cleanText;
+    const hasGifDisplay = displayFiles.some((f) => /\.gif$/i.test(f));
+    const mediaMetaPrefix =
+      storyboards.length > 0 || hasGifDisplay ? buildMediaMetaBlock(displayFiles, storyboards) : "";
+    const bodyText = cleanText.trim() ? cleanText : rewindPrefix ? "(见附带图片)" : "";
+    const promptText = `${rewindPrefix}${mediaMetaPrefix}${bodyText}`;
     if (promptText.trim().length > 0) {
       blocks.push({ type: "text", text: promptText });
     }

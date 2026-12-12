@@ -1,3 +1,4 @@
+import { buildGifStoryboardInBrowser, isGifBytes } from "./gif-storyboard.js";
 import { LAZY_IMAGE_PLACEHOLDER, escapeHtml, highlightCodeLines, renderMarkdown } from "./markdown.js";
 
 const MESSAGE_PAGE_SIZE = 30;
@@ -3878,7 +3879,12 @@ function renderAttachments() {
       box.appendChild(img);
       const size = document.createElement("span");
       size.className = "attachment-size";
-      size.textContent = formatBytesKb(att.data.length);
+      if (att.modelImage?.sampledCount) {
+        size.textContent = `GIF·${att.modelImage.sampledCount}帧`;
+        box.title = `动图 ${formatBytesKb(att.data.length)}（已提取 ${att.modelImage.sampledCount}/${att.modelImage.frameCount} 帧供模型查看）`;
+      } else {
+        size.textContent = formatBytesKb(att.data.length);
+      }
       box.appendChild(size);
     }
     const rm = document.createElement("button");
@@ -3904,13 +3910,48 @@ function readFileAsDataUrl(file) {
   });
 }
 
+function base64ToUint8Array(base64) {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
 async function prepareImageFile(file) {
   const MAX_EDGE = 1600;
   const COMPRESS_THRESHOLD = 450 * 1024;
   const rawDataUrl = await readFileAsDataUrl(file);
   const rawBase64 = rawDataUrl.split(",")[1] || "";
 
-  if (file.size <= COMPRESS_THRESHOLD || file.type === "image/gif") {
+  let rawBytes = null;
+  try {
+    rawBytes = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    rawBytes = null;
+  }
+
+  const isGif = file.type === "image/gif" || (rawBytes ? isGifBytes(rawBytes) : /\.gif$/i.test(file.name || ""));
+  if (isGif) {
+    let modelImage = null;
+    try {
+      const gifBytes = rawBytes || (rawBase64 ? base64ToUint8Array(rawBase64) : null);
+      if (gifBytes) {
+        modelImage = await buildGifStoryboardInBrowser(gifBytes);
+      }
+    } catch {
+      modelImage = null;
+    }
+    return {
+      name: file.name,
+      mimeType: "image/gif",
+      data: rawBase64,
+      ...(modelImage ? { modelImage } : {}),
+    };
+  }
+
+  if (file.size <= COMPRESS_THRESHOLD) {
     return { name: file.name, mimeType: file.type || "image/png", data: rawBase64 };
   }
 
@@ -3945,7 +3986,9 @@ async function prepareImageFile(file) {
 }
 
 async function addImageFiles(fileList) {
-  const files = Array.from(fileList || []).filter((f) => f.type.startsWith("image/"));
+  const files = Array.from(fileList || []).filter(
+    (f) => f.type.startsWith("image/") || /\.(png|jpe?g|gif|webp)$/i.test(f.name || ""),
+  );
   if (!files.length) return;
 
   for (const file of files) {
@@ -4043,7 +4086,23 @@ function removeOptimisticBubble() {
 async function sendCurrentPrompt() {
   if (state.sending || state.attachments.some((a) => a.pending)) return;
   const text = el.promptInput.value;
-  const images = state.attachments.map(({ data, mimeType }) => ({ data, mimeType }));
+  const images = [];
+  for (const att of state.attachments) {
+    let modelImage = att.modelImage || null;
+    if (!modelImage && att.mimeType === "image/gif" && att.data) {
+      try {
+        modelImage = await buildGifStoryboardInBrowser(base64ToUint8Array(att.data));
+      } catch {
+        modelImage = null;
+      }
+    }
+    images.push({
+      data: att.data,
+      mimeType: att.mimeType,
+      ...(modelImage ? { modelImage } : {}),
+    });
+  }
+  const optimisticImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
   if (!text.trim() && !images.length) return;
   if (!state.currentSessionId) {
     await createNewSession();
@@ -4067,7 +4126,7 @@ async function sendCurrentPrompt() {
     id: "__optimistic__",
     type: "user",
     text,
-    images,
+    images: optimisticImages,
     timestamp: new Date().toISOString(),
   });
   optNode.dataset.optimistic = "1";

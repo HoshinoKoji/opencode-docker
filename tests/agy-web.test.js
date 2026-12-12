@@ -6,7 +6,15 @@ import {
   expandRewindContextMessages,
   extractPlanEntriesFromToolCall,
   hydrateMessagesWithTranscriptImages,
+  normalizeMediaMetaMessages,
 } from "../agy-web/acp-bridge.js";
+import {
+  computeStoryboardGrid,
+  decodeGifSampledFrames,
+  isGifBytes,
+  parseGifMetadata,
+  selectKeyframeIndices,
+} from "../agy-web/public/gif-storyboard.js";
 import {
   LAZY_IMAGE_PLACEHOLDER,
   highlightCodeLines,
@@ -2358,5 +2366,340 @@ test("session-activity reconciles completed/stale background tasks and subagents
     expect(act.activeCount).toBe(1);
   } finally {
     await rm(brainRoot, { recursive: true, force: true });
+  }
+});
+
+function buildSyntheticGif(frames) {
+  // Minimal valid 2x2 GIF89a with a 4-color Global Color Table:
+  // 0: red (255,0,0), 1: green (0,255,0), 2: blue (0,0,255), 3: white (255,255,255)
+  const out = [];
+  const pushBytes = (...arr) => out.push(...arr);
+  // Header "GIF89a"
+  pushBytes(0x47, 0x49, 0x46, 0x38, 0x39, 0x61);
+  // Logical screen descriptor: 2x2, GCT flag=1, color res=1, sort=0, size=1 (4 colors) -> 0x91
+  pushBytes(2, 0, 2, 0, 0x91, 0, 0);
+  // Global color table (4 * 3 bytes)
+  pushBytes(255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255);
+
+  for (const frame of frames) {
+    const delayCs = frame.delayCs ?? 10;
+    const disposal = frame.disposal ?? 0;
+    const transparentIdx = frame.transparentIdx ?? -1;
+    const gcePacked = ((disposal & 0x07) << 2) | (transparentIdx >= 0 ? 1 : 0);
+    // Graphic Control Extension
+    pushBytes(0x21, 0xf9, 4, gcePacked, delayCs & 0xff, (delayCs >> 8) & 0xff, transparentIdx >= 0 ? transparentIdx : 0, 0);
+    // Image Descriptor (full 2x2 frame)
+    pushBytes(0x2c, 0, 0, 0, 0, 2, 0, 2, 0, 0);
+    // LZW min code size = 2 (clear=4, eoi=5, 3-bit codes initially; 6 codes fit in 3 bytes)
+    const minCodeSize = 2;
+    const codes = [4, ...frame.pixels, 5]; // 6 codes of 3 bits each = 18 bits -> 3 bytes
+    let bits = 0;
+    let bitLen = 0;
+    const sub = [];
+    for (const c of codes) {
+      bits |= c << bitLen;
+      bitLen += 3;
+      while (bitLen >= 8) {
+        sub.push(bits & 0xff);
+        bits >>>= 8;
+        bitLen -= 8;
+      }
+    }
+    if (bitLen > 0) sub.push(bits & 0xff);
+    pushBytes(minCodeSize, sub.length, ...sub, 0);
+  }
+  pushBytes(0x3b); // Trailer
+  return new Uint8Array(out);
+}
+
+test("gif-storyboard decodes multi-frame GIFs with transparency/disposal and skips static GIFs", () => {
+  const staticGif = buildSyntheticGif([{ pixels: [0, 0, 0, 0], delayCs: 10 }]);
+  expect(isGifBytes(staticGif)).toBe(true);
+  expect(parseGifMetadata(staticGif)?.frameCount).toBe(1);
+  expect(decodeGifSampledFrames(staticGif)).toBeNull();
+
+  const animatedGif = buildSyntheticGif([
+    // Frame 0: all red, keep
+    { pixels: [0, 0, 0, 0], delayCs: 20, disposal: 1 },
+    // Frame 1: pixel 0 transparent (keeps red from frame 0), pixels 1..3 green, disposal=2 (clear to transparent)
+    { pixels: [0, 1, 1, 1], delayCs: 30, disposal: 2, transparentIdx: 0 },
+    // Frame 2: pixel 0 transparent (stays transparent after disposal=2), pixels 1..3 blue
+    { pixels: [0, 2, 2, 2], delayCs: 50, disposal: 0, transparentIdx: 0 },
+  ]);
+
+  const meta = parseGifMetadata(animatedGif);
+  expect(meta).toMatchObject({ width: 2, height: 2, frameCount: 3, durationSec: 1 });
+  expect(selectKeyframeIndices(232, 9)).toEqual([0, 29, 58, 87, 116, 144, 173, 202, 231]);
+  expect(computeStoryboardGrid(9, 408, 330)).toEqual({ cols: 3, rows: 3 });
+  expect(computeStoryboardGrid(6, 560, 472)).toEqual({ cols: 3, rows: 2 });
+
+  const decoded = decodeGifSampledFrames(animatedGif, { maxFrames: 9 });
+  expect(decoded).not.toBeNull();
+  expect(decoded.frames).toHaveLength(3);
+  // Frame 0 pixel 0: red
+  expect(Array.from(decoded.frames[0].rgba.slice(0, 4))).toEqual([255, 0, 0, 255]);
+  // Frame 1 pixel 0 kept red via transparency; pixel 1 painted green
+  expect(Array.from(decoded.frames[1].rgba.slice(0, 4))).toEqual([255, 0, 0, 255]);
+  expect(Array.from(decoded.frames[1].rgba.slice(4, 8))).toEqual([0, 255, 0, 255]);
+  // Frame 2 pixel 0 cleared by previous disposal=2; pixel 1 painted blue
+  expect(Array.from(decoded.frames[2].rgba.slice(0, 4))).toEqual([0, 0, 0, 0]);
+  expect(Array.from(decoded.frames[2].rgba.slice(4, 8))).toEqual([0, 0, 255, 255]);
+});
+
+test("agy-web preserves original animated GIFs across live send, reload, and rewind while forwarding storyboard to ACP", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-gif-"));
+  const brainRoot = path.join(dir, "brain");
+  const mockPath = path.join(dir, "mock-acp-gif.js");
+  const capturedPath = path.join(dir, "captured-prompts.json");
+
+  const mockScript = `
+const fs = require("node:fs");
+const path = require("node:path");
+const dec = new TextDecoder();
+let buf = "";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const brainRoot = ${JSON.stringify(brainRoot)};
+const capturedPath = ${JSON.stringify(capturedPath)};
+const captured = [];
+const sessions = new Map();
+let seq = 1;
+
+function handle(msg) {
+  const { id, method, params } = msg;
+  if (method === "initialize") {
+    return send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentInfo: { name: "mock-gif", version: "1.0.0" } } });
+  }
+  if (method === "session/list") {
+    return send({ jsonrpc: "2.0", id, result: { sessions: [] } });
+  }
+  if (method === "session/new") {
+    const sid = "ses_gif_" + seq++;
+    sessions.set(sid, { history: [] });
+    return send({ jsonrpc: "2.0", id, result: { sessionId: sid, configOptions: [] } });
+  }
+  if (method === "session/close") {
+    return send({ jsonrpc: "2.0", id, result: {} });
+  }
+  if (method === "session/load") {
+    const s = sessions.get(params.sessionId);
+    if (s) {
+      for (const h of s.history) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: h.role === "user" ? "user_message_chunk" : "agent_message_chunk",
+              content: { type: "text", text: h.text },
+            },
+          },
+        });
+      }
+    }
+    return send({ jsonrpc: "2.0", id, result: { configOptions: [] } });
+  }
+  if (method === "session/prompt") {
+    const sid = params.sessionId;
+    const blocks = Array.isArray(params.prompt) ? params.prompt : [];
+    const textBlock = blocks.find((b) => b.type === "text")?.text || "";
+    const imgBlocks = blocks.filter((b) => b.type === "image");
+    captured.push({ text: textBlock, images: imgBlocks.map((b) => ({ mimeType: b.mimeType, len: b.data.length })) });
+    fs.writeFileSync(capturedPath, JSON.stringify(captured, null, 2));
+
+    // Simulate agy saving a transcoded static JPG into .user_uploaded and logging transcript.jsonl
+    const uploadDir = path.join(brainRoot, sid, ".user_uploaded");
+    const logDir = path.join(brainRoot, sid, ".system_generated", "logs");
+    fs.mkdirSync(uploadDir, { recursive: true });
+    fs.mkdirSync(logDir, { recursive: true });
+    const turnNo = captured.length;
+    const uploadedName = "uploaded_media_" + turnNo + ".jpg";
+    fs.writeFileSync(path.join(uploadDir, uploadedName), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    const userLine = {
+      step_index: turnNo * 2 - 1,
+      type: "USER_INPUT",
+      created_at: "2026-12-12T10:0" + turnNo + ":00.000Z",
+      content: "<USER_REQUEST>\\n" + textBlock + "\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\n- " + path.join(uploadDir, uploadedName) + "\\n</ADDITIONAL_METADATA>",
+    };
+    const replyText = "Got GIF storyboard #" + turnNo;
+    const replyLine = {
+      step_index: turnNo * 2,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-12T10:0" + turnNo + ":05.000Z",
+      content: replyText,
+    };
+    fs.appendFileSync(path.join(logDir, "transcript.jsonl"), JSON.stringify(userLine) + "\\n" + JSON.stringify(replyLine) + "\\n");
+
+    const s = sessions.get(sid);
+    if (s) {
+      if (textBlock) s.history.push({ role: "user", text: textBlock });
+      s.history.push({ role: "assistant", text: replyText });
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: replyText } },
+      },
+    });
+    return send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+  }
+  send({ jsonrpc: "2.0", id, result: {} });
+}
+
+process.stdin.on("data", (chunk) => {
+  buf += dec.decode(chunk, { stream: true });
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (line) handle(JSON.parse(line));
+  }
+});
+`;
+  await writeFile(mockPath, mockScript);
+
+  const instance = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    brainRoot,
+    acpCommand: [process.execPath, mockPath],
+  });
+  const url = (p) => `http://127.0.0.1:${instance.port}${p}`;
+
+  try {
+    // Static storyboard module route works
+    const modRes = await fetch(url("/gif-storyboard.js"));
+    expect(modRes.status).toBe(200);
+    expect(modRes.headers.get("content-type")).toContain("application/javascript");
+
+    const gifBytes = buildSyntheticGif([
+      { pixels: [0, 0, 0, 0], delayCs: 20 },
+      { pixels: [1, 1, 1, 1], delayCs: 20 },
+      { pixels: [2, 2, 2, 2], delayCs: 20 },
+    ]);
+    const gifBase64 = Buffer.from(gifBytes).toString("base64");
+    const storyboardBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]).toString("base64");
+
+    const created = await (await fetch(url("/api/sessions"), { method: "POST", body: "{}" })).json();
+    const sid = created.snapshot.sessionId;
+
+    // 1. Send image-only animated GIF with storyboard
+    const send1 = await (
+      await fetch(url(`/api/sessions/${sid}/prompt`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "",
+          images: [
+            {
+              mimeType: "image/gif",
+              data: gifBase64,
+              modelImage: {
+                mimeType: "image/jpeg",
+                data: storyboardBase64,
+                frameCount: 232,
+                sampledCount: 9,
+                durationSec: 15.47,
+                cols: 3,
+                rows: 3,
+              },
+            },
+          ],
+        }),
+      })
+    ).json();
+
+    expect(send1.userItem.text).toBe("");
+    expect(send1.userItem.images).toHaveLength(1);
+    expect(send1.userItem.images[0].mimeType).toBe("image/gif");
+    expect(send1.userItem.images[0].filename.endsWith(".gif")).toBe(true);
+
+    // Original animated GIF bytes are served intact
+    const mediaRes = await fetch(url(send1.userItem.images[0].url));
+    expect(mediaRes.status).toBe(200);
+    expect(mediaRes.headers.get("content-type")).toBe("image/gif");
+    expect(new Uint8Array(await mediaRes.arrayBuffer())).toEqual(gifBytes);
+
+    // Wait briefly for turn 1 to settle, then send text + GIF turn 2
+    await Bun.sleep(40);
+    const send2 = await (
+      await fetch(url(`/api/sessions/${sid}/prompt`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "看这个动图",
+          images: [
+            {
+              mimeType: "image/gif",
+              data: gifBase64,
+              modelImage: {
+                mimeType: "image/jpeg",
+                data: storyboardBase64,
+                frameCount: 40,
+                sampledCount: 9,
+                durationSec: 3.2,
+                cols: 3,
+                rows: 3,
+              },
+            },
+          ],
+        }),
+      })
+    ).json();
+    expect(send2.userItem.text).toBe("看这个动图");
+    await Bun.sleep(40);
+
+    // Verify ACP received the JPEG storyboards + explanation note, NOT raw GIF
+    const captured = JSON.parse(await Bun.file(capturedPath).text());
+    expect(captured).toHaveLength(2);
+    expect(captured[0].images).toEqual([{ mimeType: "image/jpeg", len: storyboardBase64.length }]);
+    expect(captured[0].text).toContain("[动图抽帧说明：第 1 张附带图片原为 232 帧（约 15.5 秒）的动态 GIF");
+    expect(captured[1].images).toEqual([{ mimeType: "image/jpeg", len: storyboardBase64.length }]);
+    expect(captured[1].text).toContain("看这个动图");
+
+    // 2. Force reload from ACP + transcript: NO duplicate user bubbles, metadata stripped, original .gif restored!
+    const reloaded = await (await fetch(url(`/api/sessions/${sid}?reload=1`))).json();
+    const msgs = reloaded.snapshot.messages;
+    expect(msgs.map((m) => [m.type, m.text])).toEqual([
+      ["user", ""],
+      ["assistant", "Got GIF storyboard #1"],
+      ["user", "看这个动图"],
+      ["assistant", "Got GIF storyboard #2"],
+    ]);
+    expect(msgs[0].images).toHaveLength(1);
+    expect(msgs[0].images[0].mimeType).toBe("image/gif");
+    expect(msgs[0].images[0].filename).toBe(send1.userItem.images[0].filename);
+    expect(msgs[0].timestamp).toBe("2026-12-12T10:01:00.000Z");
+    expect(msgs[2].images).toHaveLength(1);
+    expect(msgs[2].images[0].mimeType).toBe("image/gif");
+    expect(msgs[2].timestamp).toBe("2026-12-12T10:02:00.000Z");
+
+    // 3. Rewind onto turn 1 returns original animated GIF in draft.images
+    const rewound = await (
+      await fetch(url(`/api/sessions/${sid}/rewind`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: msgs[0].id }),
+      })
+    ).json();
+    expect(rewound.draft.text).toBe("");
+    expect(rewound.draft.images).toHaveLength(1);
+    expect(rewound.draft.images[0].mimeType).toBe("image/gif");
+    expect(rewound.draft.images[0].data).toBe(gifBase64);
+
+    // 4. Unit check: normalizeMediaMetaMessages cleanly strips metadata after rewind prefix
+    const normalized = normalizeMediaMetaMessages(
+      [{ id: "u1", type: "user", text: "<!-- agy-web-media-meta: {\"displayFiles\":[\"web_1.gif\"]} -->\n[动图抽帧说明]\n<!-- /agy-web-media-meta -->\n\n(见附带图片)", images: [] }],
+      "ses_test",
+    );
+    expect(normalized[0].text).toBe("");
+    expect(normalized[0].images[0].filename).toBe("web_1.gif");
+    expect(normalized[0].images[0].mimeType).toBe("image/gif");
+  } finally {
+    await instance.stop(true);
+    await rm(dir, { recursive: true, force: true });
   }
 });

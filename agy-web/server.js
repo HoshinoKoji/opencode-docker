@@ -20,6 +20,7 @@ const STATIC_FILES = new Map([
   ["/", { file: "index.html", type: "text/html; charset=utf-8" }],
   ["/index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
   ["/app.js", { file: "app.js", type: "application/javascript; charset=utf-8" }],
+  ["/gif-storyboard.js", { file: "gif-storyboard.js", type: "application/javascript; charset=utf-8" }],
   ["/markdown.js", { file: "markdown.js", type: "application/javascript; charset=utf-8" }],
   ["/styles.css", { file: "styles.css", type: "text/css; charset=utf-8" }],
   ["/manifest.json", { file: "manifest.json", type: "application/manifest+json; charset=utf-8" }],
