@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  detectImageMimeFromBytes as detectServerImageMime,
   expandRewindContextMessages,
   extractPlanEntriesFromToolCall,
   hydrateMessagesWithTranscriptImages,
@@ -11,6 +12,7 @@ import {
 import {
   computeStoryboardGrid,
   decodeGifSampledFrames,
+  detectImageMimeFromBytes,
   isGifBytes,
   parseGifMetadata,
   selectKeyframeIndices,
@@ -2698,6 +2700,35 @@ process.stdin.on("data", (chunk) => {
     expect(normalized[0].text).toBe("");
     expect(normalized[0].images[0].filename).toBe("web_1.gif");
     expect(normalized[0].images[0].mimeType).toBe("image/gif");
+
+    // 5. Mislabeled image MIME (e.g. JPEG bytes declared as image/gif) is sniffed and corrected before hitting ACP
+    const jpegHeader = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+    const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+    const webpHeader = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x12, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
+    expect(detectImageMimeFromBytes(jpegHeader)).toBe("image/jpeg");
+    expect(detectImageMimeFromBytes(pngHeader)).toBe("image/png");
+    expect(detectImageMimeFromBytes(webpHeader)).toBe("image/webp");
+    expect(detectServerImageMime(jpegHeader)).toBe("image/jpeg");
+    expect(detectServerImageMime(pngHeader)).toBe("image/png");
+    expect(detectServerImageMime(webpHeader)).toBe("image/webp");
+
+    const sendMislabeled = await (
+      await fetch(url(`/api/sessions/${sid}/prompt`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "假gif真jpg",
+          images: [{ mimeType: "image/gif", data: Buffer.from(jpegHeader).toString("base64") }],
+        }),
+      })
+    ).json();
+    expect(sendMislabeled.userItem.images[0].mimeType).toBe("image/jpeg");
+    expect(sendMislabeled.userItem.images[0].filename.endsWith(".jpg")).toBe(true);
+    await Bun.sleep(40);
+    const capturedAfter = JSON.parse(await Bun.file(capturedPath).text());
+    expect(capturedAfter).toHaveLength(3);
+    expect(capturedAfter[2].images).toEqual([{ mimeType: "image/jpeg", len: Buffer.from(jpegHeader).toString("base64").length }]);
+    expect(capturedAfter[2].text).toBe("假gif真jpg");
   } finally {
     await instance.stop(true);
     await rm(dir, { recursive: true, force: true });

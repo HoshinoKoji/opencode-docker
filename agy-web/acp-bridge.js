@@ -388,7 +388,68 @@ function mimeToExt(mimeType) {
   if (m === "image/jpeg" || m === "image/jpg") return ".jpg";
   if (m === "image/gif") return ".gif";
   if (m === "image/webp") return ".webp";
+  if (m === "image/bmp") return ".bmp";
   return ".png";
+}
+
+export function detectImageMimeFromBytes(bytes) {
+  if (!bytes || bytes.length < 3) return "";
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return "image/bmp";
+  }
+  return "";
+}
+
+function resolveImageMimeFromBase64(base64, fallbackMime = "image/png") {
+  const safeFallback =
+    typeof fallbackMime === "string" && fallbackMime.startsWith("image/") ? fallbackMime : "image/png";
+  if (typeof base64 !== "string" || !base64) return safeFallback;
+  try {
+    const head = Buffer.from(base64.slice(0, 24), "base64");
+    return detectImageMimeFromBytes(head) || safeFallback;
+  } catch {
+    return safeFallback;
+  }
 }
 
 function resolveMediaFilePath(brainRoot, fallbackSessionId, img) {
@@ -1280,10 +1341,6 @@ export class AcpBridge {
     if (!image || typeof image.data !== "string" || !image.data) return image;
     if (!sessionId || !/^[\w-]+$/.test(sessionId)) return image;
 
-    const mimeType =
-      typeof image.mimeType === "string" && image.mimeType.startsWith("image/")
-        ? image.mimeType
-        : "image/png";
     let bytes;
     try {
       bytes = Buffer.from(image.data, "base64");
@@ -1291,6 +1348,12 @@ export class AcpBridge {
       return image;
     }
     if (!bytes || bytes.length === 0) return image;
+
+    const declaredMime =
+      typeof image.mimeType === "string" && image.mimeType.startsWith("image/")
+        ? image.mimeType
+        : "image/png";
+    const mimeType = detectImageMimeFromBytes(bytes) || declaredMime;
 
     const hash = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 16);
     const ext = mimeToExt(mimeType);
@@ -1741,12 +1804,17 @@ export class AcpBridge {
     const draftImages = [];
     for (const img of Array.isArray(targetMsg.images) ? targetMsg.images : []) {
       if (img?.data) {
-        draftImages.push({ mimeType: img.mimeType || "image/png", data: img.data, name: img.filename || "image" });
+        draftImages.push({
+          mimeType: resolveImageMimeFromBase64(img.data, img.mimeType || "image/png"),
+          data: img.data,
+          name: img.filename || "image",
+        });
       } else {
         const media = this._readMediaBytesForImage(sessionId, img);
         if (media?.bytes) {
           draftImages.push({
-            mimeType: img.mimeType || media.mimeType || guessImageMime(media.filename),
+            mimeType:
+              detectImageMimeFromBytes(media.bytes) || img.mimeType || media.mimeType || guessImageMime(media.filename),
             data: media.bytes.toString("base64"),
             name: media.filename,
           });
@@ -1801,7 +1869,7 @@ export class AcpBridge {
     for (const img of Array.isArray(images) ? images : []) {
       if (img && typeof img.data === "string" && img.data.length > 0) {
         imgIdx++;
-        const mimeType = typeof img.mimeType === "string" && img.mimeType.startsWith("image/") ? img.mimeType : "image/png";
+        const mimeType = resolveImageMimeFromBase64(img.data, img.mimeType);
         const persisted = this._persistInlineMedia(sessionId, { data: img.data, mimeType });
         cleanImages.push(persisted);
         if (persisted?.filename) {
@@ -1809,13 +1877,13 @@ export class AcpBridge {
         }
         const mi = img.modelImage;
         if (
+          mimeType === "image/gif" &&
           mi &&
           typeof mi.data === "string" &&
-          mi.data.length > 0 &&
-          typeof mi.mimeType === "string" &&
-          mi.mimeType.startsWith("image/")
+          mi.data.length > 0
         ) {
-          blocks.push({ type: "image", data: mi.data, mimeType: mi.mimeType });
+          const modelMime = resolveImageMimeFromBase64(mi.data, mi.mimeType || "image/jpeg");
+          blocks.push({ type: "image", data: mi.data, mimeType: modelMime });
           storyboards.push({
             index: imgIdx,
             frameCount: Math.max(2, Math.floor(Number(mi.frameCount) || 2)),

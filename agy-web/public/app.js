@@ -1,4 +1,4 @@
-import { buildGifStoryboardInBrowser, isGifBytes } from "./gif-storyboard.js";
+import { buildGifStoryboardInBrowser, detectImageMimeFromBytes } from "./gif-storyboard.js";
 import { LAZY_IMAGE_PLACEHOLDER, escapeHtml, highlightCodeLines, renderMarkdown } from "./markdown.js";
 
 const MESSAGE_PAGE_SIZE = 30;
@@ -3929,16 +3929,17 @@ async function prepareImageFile(file) {
   try {
     rawBytes = new Uint8Array(await file.arrayBuffer());
   } catch {
-    rawBytes = null;
+    rawBytes = rawBase64 ? base64ToUint8Array(rawBase64) : null;
   }
 
-  const isGif = file.type === "image/gif" || (rawBytes ? isGifBytes(rawBytes) : /\.gif$/i.test(file.name || ""));
-  if (isGif) {
+  const sniffedMime = rawBytes ? detectImageMimeFromBytes(rawBytes) : "";
+  const effectiveMime = sniffedMime || (file.type?.startsWith("image/") ? file.type : "image/png");
+
+  if (effectiveMime === "image/gif") {
     let modelImage = null;
     try {
-      const gifBytes = rawBytes || (rawBase64 ? base64ToUint8Array(rawBase64) : null);
-      if (gifBytes) {
-        modelImage = await buildGifStoryboardInBrowser(gifBytes);
+      if (rawBytes) {
+        modelImage = await buildGifStoryboardInBrowser(rawBytes);
       }
     } catch {
       modelImage = null;
@@ -3952,7 +3953,7 @@ async function prepareImageFile(file) {
   }
 
   if (file.size <= COMPRESS_THRESHOLD) {
-    return { name: file.name, mimeType: file.type || "image/png", data: rawBase64 };
+    return { name: file.name, mimeType: effectiveMime, data: rawBase64 };
   }
 
   try {
@@ -3982,7 +3983,7 @@ async function prepareImageFile(file) {
     // Fallback to original bytes if canvas compression is unavailable.
   }
 
-  return { name: file.name, mimeType: file.type || "image/png", data: rawBase64 };
+  return { name: file.name, mimeType: effectiveMime, data: rawBase64 };
 }
 
 async function addImageFiles(fileList) {
@@ -4088,17 +4089,30 @@ async function sendCurrentPrompt() {
   const text = el.promptInput.value;
   const images = [];
   for (const att of state.attachments) {
-    let modelImage = att.modelImage || null;
-    if (!modelImage && att.mimeType === "image/gif" && att.data) {
+    let attBytes = null;
+    let effectiveMime = att.mimeType || "image/png";
+    if (att.data) {
       try {
-        modelImage = await buildGifStoryboardInBrowser(base64ToUint8Array(att.data));
+        // Sniff header bytes (first 16 bytes suffice) so mislabeled extensions never mismatch payload.
+        const headBytes = base64ToUint8Array(att.data.slice(0, 24));
+        const sniffed = detectImageMimeFromBytes(headBytes);
+        if (sniffed) effectiveMime = sniffed;
+      } catch {
+        // Keep declared MIME type if header decode fails.
+      }
+    }
+    let modelImage = effectiveMime === "image/gif" ? att.modelImage || null : null;
+    if (!modelImage && effectiveMime === "image/gif" && att.data) {
+      try {
+        attBytes = base64ToUint8Array(att.data);
+        modelImage = await buildGifStoryboardInBrowser(attBytes);
       } catch {
         modelImage = null;
       }
     }
     images.push({
       data: att.data,
-      mimeType: att.mimeType,
+      mimeType: effectiveMime,
       ...(modelImage ? { modelImage } : {}),
     });
   }
