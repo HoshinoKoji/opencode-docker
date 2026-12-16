@@ -50,6 +50,55 @@ export function extractPlanEntriesFromToolCall(update) {
     }));
 }
 
+export function isAskQuestionTool(itemOrUpdate) {
+  const name = String(itemOrUpdate?.name || "").trim().toLowerCase();
+  if (name === "ask_question") return true;
+  if (!name && typeof itemOrUpdate?.title === "string") {
+    return /^(?:run\s+)?ask_question\b/i.test(itemOrUpdate.title.trim());
+  }
+  return false;
+}
+
+export function extractAskQuestionPayload(itemOrUpdate) {
+  if (!isAskQuestionTool(itemOrUpdate)) return null;
+  let args = itemOrUpdate?.args ?? itemOrUpdate?.rawInput;
+  if (typeof args === "string") {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      return null;
+    }
+  }
+  if (!args || typeof args !== "object") return null;
+  let rawQuestions = args.questions;
+  if (typeof rawQuestions === "string") {
+    try {
+      rawQuestions = JSON.parse(rawQuestions);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return null;
+
+  const questions = [];
+  for (const entry of rawQuestions) {
+    if (!entry || typeof entry !== "object") continue;
+    const question = String(entry.question || "").trim();
+    const rawOptions = Array.isArray(entry.options) ? entry.options : [];
+    const options = rawOptions
+      .map((opt) => String(opt ?? "").trim())
+      .filter(Boolean);
+    if (!question && options.length === 0) continue;
+    questions.push({
+      question: question || "请选择一项",
+      options,
+      isMultiSelect: Boolean(entry.is_multi_select ?? entry.isMultiSelect),
+    });
+  }
+  if (!questions.length) return null;
+  return { questions };
+}
+
 function extractToolOutput(update) {
   const raw = update?.rawOutput;
   if (typeof raw === "string") return raw;
@@ -1299,6 +1348,10 @@ export class AcpBridge {
       if (outputText) item.output = outputText;
       if (exitCode !== null) item.exitCode = exitCode;
       if (Array.isArray(update.locations)) item.locations = update.locations;
+    }
+    const askQuestion = extractAskQuestionPayload(item);
+    if (askQuestion) {
+      item.askQuestion = askQuestion;
     }
     return item;
   }

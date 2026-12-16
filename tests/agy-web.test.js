@@ -5,10 +5,20 @@ import path from "node:path";
 import {
   detectImageMimeFromBytes as detectServerImageMime,
   expandRewindContextMessages,
+  extractAskQuestionPayload,
   extractPlanEntriesFromToolCall,
   hydrateMessagesWithTranscriptImages,
   normalizeMediaMetaMessages,
 } from "../agy-web/acp-bridge.js";
+import {
+  createAskQuestionDraft,
+  extractAskQuestionPayloadFromItem,
+  formatAskQuestionAnswer,
+  getAskQuestionState,
+  isSyntheticAskQuestionEcho,
+  parseOptionLabel,
+  validateAskQuestionDraft,
+} from "../agy-web/public/ask-question.js";
 import {
   computeStoryboardGrid,
   decodeGifSampledFrames,
@@ -2729,6 +2739,299 @@ process.stdin.on("data", (chunk) => {
     expect(capturedAfter).toHaveLength(3);
     expect(capturedAfter[2].images).toEqual([{ mimeType: "image/jpeg", len: Buffer.from(jpegHeader).toString("base64").length }]);
     expect(capturedAfter[2].text).toBe("假gif真jpg");
+  } finally {
+    await instance.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("ask_question helpers parse payloads, detect synthetic echoes, validate and format answers", () => {
+  // 1. Server + client payload extraction (array and JSON-stringified transcript forms)
+  const arrPayload = extractAskQuestionPayload({
+    name: "ask_question",
+    args: {
+      questions: [
+        {
+          question: "卡片放哪里？",
+          options: ["(Recommended) 直接嵌在消息流末尾", "浮在输入框上方"],
+          is_multi_select: false,
+        },
+      ],
+    },
+  });
+  expect(arrPayload).toEqual({
+    questions: [
+      {
+        question: "卡片放哪里？",
+        options: ["(Recommended) 直接嵌在消息流末尾", "浮在输入框上方"],
+        isMultiSelect: false,
+      },
+    ],
+  });
+
+  const strPayload = extractAskQuestionPayloadFromItem({
+    id: "tc_1",
+    type: "tool",
+    name: "ask_question",
+    args: {
+      questions: JSON.stringify([
+        { question: "选颜色", options: ["Red", "Blue"], is_multi_select: true },
+      ]),
+    },
+  });
+  expect(strPayload).toEqual({
+    questions: [{ question: "选颜色", options: ["Red", "Blue"], isMultiSelect: true }],
+  });
+
+  // 2. Recommended badge parsing
+  expect(parseOptionLabel("(Recommended) 直接嵌在消息流末尾")).toEqual({
+    label: "直接嵌在消息流末尾",
+    recommended: true,
+    raw: "(Recommended) 直接嵌在消息流末尾",
+  });
+  expect(parseOptionLabel("方案 B（推荐）")).toEqual({
+    label: "方案 B",
+    recommended: true,
+    raw: "方案 B（推荐）",
+  });
+  expect(parseOptionLabel("普通选项")).toEqual({
+    label: "普通选项",
+    recommended: false,
+    raw: "普通选项",
+  });
+
+  // 3. Synthetic ACP echo detection (suppress exact echo, keep real prose)
+  const msgs = [
+    { id: "u1", type: "user", text: "帮我选一下" },
+    { id: "t1", type: "tool", name: "ask_question", askQuestion: arrPayload },
+    {
+      id: "a1",
+      type: "assistant",
+      text: "\n卡片放哪里？\n- [1] (Recommended) 直接嵌在消息流末尾\n- [2] 浮在输入框上方\n",
+      streaming: false,
+    },
+  ];
+  expect(isSyntheticAskQuestionEcho(msgs, 2)).toBe(true);
+  expect(getAskQuestionState(msgs, "t1", { running: true })).toEqual({
+    active: false,
+    answered: false,
+    waitingTurnEnd: true,
+  });
+  expect(getAskQuestionState(msgs, "t1", { running: false })).toEqual({
+    active: true,
+    answered: false,
+    waitingTurnEnd: false,
+  });
+
+  const msgsWithExtraProse = [
+    ...msgs.slice(0, 2),
+    {
+      id: "a2",
+      type: "assistant",
+      text: "卡片放哪里？\n- [1] 直接嵌在消息流末尾\n另外我建议先看下移动端效果。",
+      streaming: false,
+    },
+  ];
+  expect(isSyntheticAskQuestionEcho(msgsWithExtraProse, 2)).toBe(false);
+
+  const msgsAnswered = [...msgs, { id: "u2", type: "user", text: "直接嵌在消息流末尾" }];
+  expect(getAskQuestionState(msgsAnswered, "t1", { running: false })).toEqual({
+    active: false,
+    answered: true,
+    waitingTurnEnd: false,
+  });
+
+  // 4. Draft validation and answer formatting (single + multi + Other)
+  const singleDraft = createAskQuestionDraft(arrPayload.questions);
+  expect(validateAskQuestionDraft(arrPayload.questions, singleDraft).complete).toBe(false);
+  singleDraft[0].selected = [0];
+  expect(validateAskQuestionDraft(arrPayload.questions, singleDraft).complete).toBe(true);
+  expect(formatAskQuestionAnswer(arrPayload.questions, singleDraft)).toBe("直接嵌在消息流末尾");
+
+  const multiQuestions = [
+    { question: "选框架", options: ["(Recommended) Bun", "Node"], isMultiSelect: false },
+    { question: "需要哪些特性", options: ["单选", "多选"], isMultiSelect: true },
+  ];
+  const multiDraft = createAskQuestionDraft(multiQuestions);
+  multiDraft[0].selected = [0];
+  multiDraft[1].selected = [0, 1];
+  multiDraft[1].otherSelected = true;
+  multiDraft[1].otherText = "  ";
+  expect(validateAskQuestionDraft(multiQuestions, multiDraft).complete).toBe(false);
+  multiDraft[1].otherText = "移动端适配";
+  expect(validateAskQuestionDraft(multiQuestions, multiDraft).complete).toBe(true);
+  expect(formatAskQuestionAnswer(multiQuestions, multiDraft)).toBe(
+    "1. 选框架\n回答：Bun\n\n2. 需要哪些特性\n回答：单选；多选；移动端适配",
+  );
+});
+
+test("agy-web normalizes ask_question tool calls end-to-end and serves /ask-question.js", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-askq-"));
+  const mockPath = path.join(dir, "mock-acp-askq.js");
+  await writeFile(
+    mockPath,
+    `
+const dec = new TextDecoder();
+let buf = "";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let turnCount = 0;
+const handle = (msg) => {
+  if (msg.method === "initialize") {
+    return send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "Mock AskQ", version: "1.0" } },
+    });
+  }
+  if (msg.method === "session/list") {
+    return send({ jsonrpc: "2.0", id: msg.id, result: { sessions: [] } });
+  }
+  if (msg.method === "session/new") {
+    return send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "ses_askq", configOptions: [] },
+    });
+  }
+  if (msg.method === "session/prompt") {
+    turnCount += 1;
+    const sid = msg.params.sessionId;
+    if (turnCount === 1) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_ask_1",
+            name: "ask_question",
+            status: "in_progress",
+            title: "Run ask_question",
+            rawInput: {
+              questions: [
+                { question: "What color?", options: ["(Recommended) Red", "Blue"], is_multi_select: false },
+              ],
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_ask_1",
+            name: "ask_question",
+            status: "pending",
+            title: "Run ask_question",
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "\\nWhat color?\\n- [1] (Recommended) Red\\n- [2] Blue\\n" },
+          },
+        },
+      });
+      return send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+    const text = (msg.params.prompt || []).map((p) => p.text || "").join("");
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Picked: " + text },
+        },
+      },
+    });
+    return send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+  send({ jsonrpc: "2.0", id: msg.id, result: {} });
+};
+(async () => {
+  for await (const chunk of Bun.stdin.stream()) {
+    buf += dec.decode(chunk, { stream: true });
+    const lines = buf.split("\\n");
+    buf = lines.pop();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      handle(JSON.parse(line));
+    }
+  }
+})();
+`,
+  );
+
+  const instance = await startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    acpCommand: ["bun", mockPath],
+    log: false,
+  });
+
+  try {
+    const url = (p) => `http://127.0.0.1:${instance.port}${p}`;
+
+    // Static asset check
+    const jsRes = await fetch(url("/ask-question.js"));
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("content-type")).toContain("application/javascript");
+
+    // Create session & trigger ask_question
+    const created = await (await fetch(url("/api/sessions"), { method: "POST", body: "{}" })).json();
+    const sid = created.snapshot.sessionId;
+    await fetch(url(`/api/sessions/${sid}/prompt`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Ask me a color" }),
+    });
+    await Bun.sleep(60);
+
+    const snap1 = (await (await fetch(url(`/api/sessions/${sid}`))).json()).snapshot;
+    const askTool = snap1.messages.find((m) => m.type === "tool" && m.name === "ask_question");
+    expect(askTool).toBeTruthy();
+    expect(askTool.askQuestion).toEqual({
+      questions: [{ question: "What color?", options: ["(Recommended) Red", "Blue"], isMultiSelect: false }],
+    });
+    const echoIdx = snap1.messages.findIndex((m) => m.type === "assistant");
+    expect(echoIdx).toBeGreaterThan(0);
+    expect(isSyntheticAskQuestionEcho(snap1.messages, echoIdx)).toBe(true);
+    expect(getAskQuestionState(snap1.messages, askTool.id, { running: snap1.running })).toEqual({
+      active: true,
+      answered: false,
+      waitingTurnEnd: false,
+    });
+
+    // Submit formatted answer as next prompt
+    await fetch(url(`/api/sessions/${sid}/prompt`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Red" }),
+    });
+    await Bun.sleep(60);
+
+    const snap2 = (await (await fetch(url(`/api/sessions/${sid}`))).json()).snapshot;
+    expect(getAskQuestionState(snap2.messages, askTool.id, { running: snap2.running })).toEqual({
+      active: false,
+      answered: true,
+      waitingTurnEnd: false,
+    });
+    const finalReply = snap2.messages[snap2.messages.length - 1];
+    expect(finalReply.type).toBe("assistant");
+    expect(finalReply.text).toBe("Picked: Red");
   } finally {
     await instance.stop(true);
     await rm(dir, { recursive: true, force: true });

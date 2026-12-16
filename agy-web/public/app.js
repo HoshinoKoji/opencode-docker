@@ -1,3 +1,12 @@
+import {
+  createAskQuestionDraft,
+  extractAskQuestionPayloadFromItem,
+  formatAskQuestionAnswer,
+  getAskQuestionState,
+  isSyntheticAskQuestionEcho,
+  parseOptionLabel,
+  validateAskQuestionDraft,
+} from "./ask-question.js";
 import { buildGifStoryboardInBrowser, detectImageMimeFromBytes } from "./gif-storyboard.js";
 import { LAZY_IMAGE_PLACEHOLDER, escapeHtml, highlightCodeLines, renderMarkdown } from "./markdown.js";
 
@@ -40,6 +49,7 @@ const state = {
   reconnectTimer: null,
   pingTimer: null,
   attachments: [],
+  askQuestionDrafts: new Map(),
   sending: false,
   autoScroll: true,
   defaultCwd: "",
@@ -3103,6 +3113,16 @@ function updateItemElement(wrap, item) {
   }
 
   if (item.type === "assistant") {
+    const msgs = state.snapshot?.messages || [];
+    const msgIdx = msgs.findIndex((m) => m && m.id === item.id);
+    if (msgIdx >= 0 && isSyntheticAskQuestionEcho(msgs, msgIdx)) {
+      wrap.hidden = true;
+      wrap.dataset.askEcho = "1";
+      return;
+    }
+    wrap.hidden = false;
+    delete wrap.dataset.askEcho;
+
     let body = wrap.querySelector(".msg-assistant");
     if (!body) {
       wrap.innerHTML = "";
@@ -3181,6 +3201,11 @@ function updateItemElement(wrap, item) {
   }
 
   if (item.type === "tool") {
+    const askPayload = extractAskQuestionPayloadFromItem(item);
+    if (askPayload) {
+      renderAskQuestionCard(wrap, item, askPayload);
+      return;
+    }
     let details = wrap.querySelector("details.tool-card");
     if (!details) {
       wrap.innerHTML = "";
@@ -3241,6 +3266,272 @@ function updateItemElement(wrap, item) {
       : "";
     wrap.innerHTML = `<div class="msg-error">${escapeHtml(item.text || "发生错误")}</div>${tsHtml}`;
   }
+}
+
+function getOrCreateAskQuestionDraft(itemId, questions) {
+  const existing = state.askQuestionDrafts.get(itemId);
+  if (Array.isArray(existing) && existing.length === questions.length) {
+    return existing;
+  }
+  const fresh = createAskQuestionDraft(questions);
+  state.askQuestionDrafts.set(itemId, fresh);
+  return fresh;
+}
+
+function refreshAskQuestionCards() {
+  const msgs = state.snapshot?.messages || [];
+  if (!msgs.length) return;
+  for (const item of msgs) {
+    if (!item || item.type !== "tool") continue;
+    if (!extractAskQuestionPayloadFromItem(item)) continue;
+    const node = el.messages.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`);
+    if (node) updateItemElement(node, item);
+  }
+}
+
+function renderAskQuestionCard(wrap, item, askPayload) {
+  const questions = askPayload.questions || [];
+  const aqState = getAskQuestionState(state.snapshot?.messages || [], item.id, {
+    running: Boolean(state.snapshot?.running),
+    sending: Boolean(state.sending),
+  });
+  const tsLabel = formatMessageTime(item.timestamp);
+  const tsHtml = tsLabel
+    ? `<time class="card-time" datetime="${escapeHtml(item.timestamp)}" title="${escapeHtml(formatFullTime(item.timestamp))}">${escapeHtml(tsLabel)}</time>`
+    : "";
+
+  const stateSig = `${item.id}|${aqState.active ? 1 : 0}|${aqState.answered ? 1 : 0}|${aqState.waitingTurnEnd ? 1 : 0}|${questions.length}`;
+  if (wrap.dataset.askStateSig === stateSig && (wrap.querySelector(".ask-question-card") || wrap.querySelector(".ask-question-archived"))) {
+    return;
+  }
+  wrap.dataset.askStateSig = stateSig;
+
+  if (aqState.answered) {
+    state.askQuestionDrafts.delete(item.id);
+    wrap.innerHTML = "";
+    const details = document.createElement("details");
+    details.className = "tool-card ask-question-archived";
+    const summary = document.createElement("summary");
+    const firstTitle = questions[0]?.question || "互动提问";
+    const summaryTitle = questions.length > 1 ? `${questions.length} 个问题 · ${firstTitle}` : firstTitle;
+    summary.innerHTML =
+      '<span class="tool-state completed" title="已回复">✓</span>' +
+      '<span class="tool-badge tool-badge-ask">提问</span>' +
+      `<span class="tool-title" title="${escapeHtml(summaryTitle)}">${escapeHtml(summaryTitle)}</span>` +
+      `<span class="tool-summary-right"><span class="ask-archived-status">已回复</span>${tsHtml}<span class="card-caret">▾</span></span>`;
+
+    const body = document.createElement("div");
+    body.className = "tool-body ask-archived-body";
+    questions.forEach((q, qIdx) => {
+      const qWrap = document.createElement("div");
+      qWrap.className = "ask-archived-q";
+      const qTitle = document.createElement("div");
+      qTitle.className = "ask-archived-q-title";
+      qTitle.textContent = `${questions.length > 1 ? `${qIdx + 1}. ` : ""}${q.question}${q.isMultiSelect ? "（可多选）" : ""}`;
+      qWrap.appendChild(qTitle);
+      if (q.options.length) {
+        const ul = document.createElement("ul");
+        ul.className = "ask-archived-options";
+        q.options.forEach((rawOpt, optIdx) => {
+          const parsed = parseOptionLabel(rawOpt);
+          const li = document.createElement("li");
+          li.textContent = `[${optIdx + 1}] ${parsed.label}${parsed.recommended ? "（推荐）" : ""}`;
+          ul.appendChild(li);
+        });
+        qWrap.appendChild(ul);
+      }
+      body.appendChild(qWrap);
+    });
+    details.appendChild(summary);
+    details.appendChild(body);
+    wrap.appendChild(details);
+    return;
+  }
+
+  const draft = getOrCreateAskQuestionDraft(item.id, questions);
+  const interactive = aqState.active;
+
+  wrap.innerHTML = "";
+  const card = document.createElement("div");
+  card.className = `ask-question-card${interactive ? "" : " is-waiting"}`;
+
+  const header = document.createElement("div");
+  header.className = "ask-q-header";
+  const titleText = questions.length > 1 ? `请回答以下问题（共 ${questions.length} 题）` : "需要你的选择";
+  const statusPillText = state.sending ? "正在提交…" : interactive ? "待回答" : "加载中…";
+  header.innerHTML =
+    `<div class="ask-q-header-left"><span class="ask-q-icon" aria-hidden="true">?</span><span class="ask-q-heading">${escapeHtml(titleText)}</span></div>` +
+    `<div class="ask-q-header-right"><span class="ask-q-status-pill${interactive ? " active" : ""}">${escapeHtml(statusPillText)}</span>${tsHtml}</div>`;
+  card.appendChild(header);
+
+  const listEl = document.createElement("div");
+  listEl.className = "ask-q-list";
+
+  const footer = document.createElement("div");
+  footer.className = "ask-q-footer";
+  const hint = document.createElement("span");
+  hint.className = "ask-q-hint";
+  hint.textContent = interactive ? "点选后提交，或直接在下方输入框自由回复" : "等待问题加载完成…";
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "button";
+  submitBtn.className = "ask-q-submit";
+
+  const syncSubmitState = () => {
+    const v = validateAskQuestionDraft(questions, draft);
+    submitBtn.disabled = !interactive || !v.complete;
+    if (state.sending) {
+      submitBtn.textContent = "正在提交…";
+    } else if (v.complete) {
+      submitBtn.textContent = questions.length > 1 ? "提交全部回答" : "提交回答";
+    } else if (questions.length > 1) {
+      submitBtn.textContent = `已选 ${v.answeredCount}/${v.totalCount} 题`;
+    } else {
+      submitBtn.textContent = "请选择或填写回答";
+    }
+  };
+
+  const triggerSubmit = async () => {
+    if (!interactive || state.sending) return;
+    const v = validateAskQuestionDraft(questions, draft);
+    if (!v.complete) {
+      showToast("请先完成所有问题的选择或填写自定义回答");
+      return;
+    }
+    const answerText = formatAskQuestionAnswer(questions, draft);
+    if (!answerText.trim()) return;
+    const ok = await sendPromptPayload({ text: answerText, images: [], clearComposer: false });
+    if (ok) {
+      state.askQuestionDrafts.delete(item.id);
+    }
+  };
+
+  submitBtn.addEventListener("click", triggerSubmit);
+
+  questions.forEach((q, qIdx) => {
+    const entry = draft[qIdx];
+    const block = document.createElement("div");
+    block.className = "ask-q-block";
+
+    const qHead = document.createElement("div");
+    qHead.className = "ask-q-question";
+    const numPrefix = questions.length > 1 ? `<span class="ask-q-num">${qIdx + 1}.</span>` : "";
+    const multiBadge = q.isMultiSelect ? '<span class="ask-q-multi-tag">可多选</span>' : "";
+    qHead.innerHTML = `${numPrefix}<span class="ask-q-question-text">${escapeHtml(q.question)}</span>${multiBadge}`;
+    block.appendChild(qHead);
+
+    const optsEl = document.createElement("div");
+    optsEl.className = "ask-q-options";
+    optsEl.setAttribute("role", q.isMultiSelect ? "group" : "radiogroup");
+
+    const optionButtons = [];
+    let otherBtn = null;
+    let otherInputWrap = null;
+    let otherInput = null;
+
+    const syncQuestionDom = () => {
+      optionButtons.forEach((btn, idx) => {
+        const checked = entry.selected.includes(idx);
+        btn.classList.toggle("selected", checked);
+        btn.setAttribute("aria-checked", checked ? "true" : "false");
+      });
+      if (otherBtn) {
+        otherBtn.classList.toggle("selected", Boolean(entry.otherSelected));
+        otherBtn.setAttribute("aria-checked", entry.otherSelected ? "true" : "false");
+      }
+      if (otherInputWrap) {
+        otherInputWrap.hidden = !entry.otherSelected;
+      }
+      syncSubmitState();
+    };
+
+    q.options.forEach((rawOpt, optIdx) => {
+      const parsed = parseOptionLabel(rawOpt);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `ask-q-option${q.isMultiSelect ? " multi" : " single"}`;
+      btn.setAttribute("role", q.isMultiSelect ? "checkbox" : "radio");
+      btn.disabled = !interactive;
+      btn.innerHTML =
+        `<span class="ask-q-indicator" aria-hidden="true"></span>` +
+        `<span class="ask-q-opt-index">${optIdx + 1}</span>` +
+        `<span class="ask-q-opt-label">${escapeHtml(parsed.label)}</span>` +
+        (parsed.recommended ? '<span class="ask-q-rec-badge">推荐</span>' : "");
+
+      btn.addEventListener("click", () => {
+        if (!interactive) return;
+        if (q.isMultiSelect) {
+          const pos = entry.selected.indexOf(optIdx);
+          if (pos >= 0) entry.selected.splice(pos, 1);
+          else entry.selected.push(optIdx);
+        } else {
+          entry.selected = [optIdx];
+          entry.otherSelected = false;
+        }
+        syncQuestionDom();
+      });
+      optionButtons.push(btn);
+      optsEl.appendChild(btn);
+    });
+
+    // Always append an "Other" custom input option (matching native ask_question UI).
+    otherBtn = document.createElement("button");
+    otherBtn.type = "button";
+    otherBtn.className = `ask-q-option ask-q-option-other${q.isMultiSelect ? " multi" : " single"}`;
+    otherBtn.setAttribute("role", q.isMultiSelect ? "checkbox" : "radio");
+    otherBtn.disabled = !interactive;
+    otherBtn.innerHTML =
+      `<span class="ask-q-indicator" aria-hidden="true"></span>` +
+      `<span class="ask-q-opt-index">${q.options.length + 1}</span>` +
+      '<span class="ask-q-opt-label">其他（自定义回答）</span>';
+
+    otherBtn.addEventListener("click", () => {
+      if (!interactive) return;
+      if (q.isMultiSelect) {
+        entry.otherSelected = !entry.otherSelected;
+      } else {
+        entry.selected = [];
+        entry.otherSelected = true;
+      }
+      syncQuestionDom();
+      if (entry.otherSelected && otherInput) {
+        otherInput.focus();
+      }
+    });
+    optsEl.appendChild(otherBtn);
+
+    otherInputWrap = document.createElement("div");
+    otherInputWrap.className = "ask-q-other-wrap";
+    otherInputWrap.hidden = !entry.otherSelected;
+    otherInput = document.createElement("input");
+    otherInput.type = "text";
+    otherInput.className = "ask-q-other-input";
+    otherInput.placeholder = "输入你的自定义回答…";
+    otherInput.value = entry.otherText || "";
+    otherInput.disabled = !interactive;
+    otherInput.addEventListener("input", () => {
+      entry.otherText = otherInput.value;
+      syncSubmitState();
+    });
+    otherInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing) {
+        ev.preventDefault();
+        triggerSubmit();
+      }
+    });
+    otherInputWrap.appendChild(otherInput);
+    optsEl.appendChild(otherInputWrap);
+
+    block.appendChild(optsEl);
+    listEl.appendChild(block);
+    syncQuestionDom();
+  });
+
+  card.appendChild(listEl);
+  footer.appendChild(hint);
+  footer.appendChild(submitBtn);
+  card.appendChild(footer);
+  wrap.appendChild(card);
+  syncSubmitState();
 }
 
 function applySessionSnapshot(snapshot) {
@@ -3481,6 +3772,9 @@ function upsertMessageItem(item) {
     const liveRow = document.getElementById("live-status-row");
     if (liveRow) el.messages.insertBefore(node, liveRow);
     else el.messages.appendChild(node);
+  }
+  if (item.type === "user" || item.type === "divider" || (item.type === "tool" && extractAskQuestionPayloadFromItem(item))) {
+    refreshAskQuestionCards();
   }
   if (state.autoScroll) scrollToBottom(false);
 }
@@ -4084,6 +4378,79 @@ function removeOptimisticBubble() {
   if (opt) opt.remove();
 }
 
+async function sendPromptPayload({ text, images = [], clearComposer = false } = {}) {
+  if (state.sending) return false;
+  const optimisticImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
+  if (!String(text || "").trim() && !images.length) return false;
+  if (!state.currentSessionId) {
+    await createNewSession();
+  }
+  if (!state.currentSessionId) return false;
+
+  const savedAttachments = clearComposer ? [...state.attachments] : [];
+  state.sending = true;
+  if (clearComposer) {
+    el.promptInput.value = "";
+    autoResizeInput();
+    el.slashMenu.hidden = true;
+    state.attachments = [];
+    renderAttachments();
+  }
+  refreshAskQuestionCards();
+  state.autoScroll = true;
+
+  // Show optimistic bubble immediately so mobile taps feel instant.
+  const empty = el.messages.querySelector(".empty-state");
+  if (empty) empty.remove();
+  removeOptimisticBubble();
+  const optNode = buildItemElement({
+    id: "__optimistic__",
+    type: "user",
+    text,
+    images: optimisticImages,
+    timestamp: new Date().toISOString(),
+  });
+  optNode.dataset.optimistic = "1";
+  const bubble = optNode.querySelector(".msg-user");
+  if (bubble) {
+    bubble.classList.add("optimistic");
+    const statusLine = document.createElement("div");
+    statusLine.className = "msg-upload-status";
+    statusLine.innerHTML = `<span class="spinner"></span><span class="upload-label">${images.length ? "正在上传图片 0%…" : "正在发送…"}</span>`;
+    bubble.appendChild(statusLine);
+  }
+  el.messages.appendChild(optNode);
+  setLiveStatus("");
+  scrollToBottom(true);
+
+  let ok = false;
+  try {
+    const endpoint = `/api/sessions/${encodeURIComponent(state.currentSessionId)}/prompt`;
+    await postJsonWithProgress(endpoint, { text, images }, (pct) => {
+      if (!images.length) return;
+      const label = pct < 100 ? `正在上传图片 ${pct}%…` : "上传完成，等待响应…";
+      const labelEl = optNode.querySelector(".upload-label");
+      if (labelEl) labelEl.textContent = label;
+    });
+    ok = true;
+  } catch (err) {
+    removeOptimisticBubble();
+    setLiveStatus("");
+    showToast(`发送失败：${err.message}`);
+    if (clearComposer) {
+      el.promptInput.value = text;
+      state.attachments = savedAttachments;
+      renderAttachments();
+      autoResizeInput();
+    }
+  } finally {
+    state.sending = false;
+    updateComposerDisabled();
+    refreshAskQuestionCards();
+  }
+  return ok;
+}
+
 async function sendCurrentPrompt() {
   if (state.sending || state.attachments.some((a) => a.pending)) return;
   const text = el.promptInput.value;
@@ -4116,66 +4483,7 @@ async function sendCurrentPrompt() {
       ...(modelImage ? { modelImage } : {}),
     });
   }
-  const optimisticImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
-  if (!text.trim() && !images.length) return;
-  if (!state.currentSessionId) {
-    await createNewSession();
-  }
-  if (!state.currentSessionId) return;
-
-  const savedAttachments = [...state.attachments];
-  state.sending = true;
-  el.promptInput.value = "";
-  autoResizeInput();
-  el.slashMenu.hidden = true;
-  state.attachments = [];
-  renderAttachments();
-  state.autoScroll = true;
-
-  // Show optimistic bubble immediately so mobile taps feel instant.
-  const empty = el.messages.querySelector(".empty-state");
-  if (empty) empty.remove();
-  removeOptimisticBubble();
-  const optNode = buildItemElement({
-    id: "__optimistic__",
-    type: "user",
-    text,
-    images: optimisticImages,
-    timestamp: new Date().toISOString(),
-  });
-  optNode.dataset.optimistic = "1";
-  const bubble = optNode.querySelector(".msg-user");
-  if (bubble) {
-    bubble.classList.add("optimistic");
-    const statusLine = document.createElement("div");
-    statusLine.className = "msg-upload-status";
-    statusLine.innerHTML = `<span class="spinner"></span><span class="upload-label">${images.length ? "正在上传图片 0%…" : "正在发送…"}</span>`;
-    bubble.appendChild(statusLine);
-  }
-  el.messages.appendChild(optNode);
-  setLiveStatus("");
-  scrollToBottom(true);
-
-  try {
-    const endpoint = `/api/sessions/${encodeURIComponent(state.currentSessionId)}/prompt`;
-    await postJsonWithProgress(endpoint, { text, images }, (pct) => {
-      if (!images.length) return;
-      const label = pct < 100 ? `正在上传图片 ${pct}%…` : "上传完成，等待响应…";
-      const labelEl = optNode.querySelector(".upload-label");
-      if (labelEl) labelEl.textContent = label;
-    });
-  } catch (err) {
-    removeOptimisticBubble();
-    setLiveStatus("");
-    showToast(`发送失败：${err.message}`);
-    el.promptInput.value = text;
-    state.attachments = savedAttachments;
-    renderAttachments();
-    autoResizeInput();
-  } finally {
-    state.sending = false;
-    updateComposerDisabled();
-  }
+  await sendPromptPayload({ text, images, clearComposer: true });
 }
 
 async function cancelCurrentPrompt() {
@@ -4361,6 +4669,7 @@ function handleWsMessage(msg) {
     }
     const hasImgs = Array.isArray(msg.userItem?.images) && msg.userItem.images.length > 0;
     setLiveStatus(hasImgs ? "图片已送达，等待模型读取并思考…" : "等待模型响应…");
+    refreshAskQuestionCards();
     renderHeaderMeta();
     return;
   }
@@ -4390,6 +4699,7 @@ function handleWsMessage(msg) {
       }
     }
     renderHeaderMeta();
+    refreshAskQuestionCards();
     fetchQuota({ force: false, silent: true });
     return;
   }
