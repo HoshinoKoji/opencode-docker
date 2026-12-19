@@ -260,6 +260,76 @@ const mathInlineExtension = {
   },
 };
 
+const MEME_SHORTCODE_START_RE = /^\[meme:([a-z0-9][a-z0-9_-]{0,63})(?:\|([^\]\r\n]*))?\]/;
+const MEME_SHORTCODE_SEARCH_RE = /\[meme:[a-z0-9][a-z0-9_-]{0,63}(?:\|[^\]\r\n]*)?\]/;
+export const MEME_SHORTCODE_RE = /\[meme:([a-z0-9][a-z0-9_-]{0,63})(?:\|([^\]\r\n]*))?\]/g;
+
+export function renderMemeStickerHtml(id, label = "") {
+  const safeId = escapeHtml(id);
+  const encodedId = encodeURIComponent(id);
+  const cleanLabel = typeof label === "string" ? label.trim() : "";
+  const altText = escapeHtml(cleanLabel || id);
+  return (
+    `<span class="meme-sticker" data-meme-id="${safeId}">` +
+    `<img class="meme-sticker-img" src="/api/memes/${encodedId}/image" alt="${altText}" loading="lazy" />` +
+    `<span class="meme-sticker-fallback">[meme:${safeId}]</span>` +
+    `</span>`
+  );
+}
+
+export function renderUserTextWithMemes(raw) {
+  const src = String(raw ?? "");
+  if (!src) return { html: "", hasMemes: false, isStickerOnly: false };
+  const re = new RegExp(MEME_SHORTCODE_RE.source, "g");
+  let lastIdx = 0;
+  let html = "";
+  let hasMemes = false;
+  let hasNonSpaceText = false;
+  let match;
+  while ((match = re.exec(src)) !== null) {
+    if (match.index > lastIdx) {
+      const segment = src.slice(lastIdx, match.index);
+      if (segment.trim()) hasNonSpaceText = true;
+      html += escapeHtml(segment);
+    }
+    hasMemes = true;
+    html += renderMemeStickerHtml(match[1], match[2] ?? "");
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < src.length) {
+    const tail = src.slice(lastIdx);
+    if (tail.trim()) hasNonSpaceText = true;
+    html += escapeHtml(tail);
+  }
+  return {
+    html,
+    hasMemes,
+    isStickerOnly: hasMemes && !hasNonSpaceText,
+  };
+}
+
+const memeStickerExtension = {
+  name: "memeSticker",
+  level: "inline",
+  start(src) {
+    const idx = src.search(MEME_SHORTCODE_SEARCH_RE);
+    return idx >= 0 ? idx : undefined;
+  },
+  tokenizer(src) {
+    const match = MEME_SHORTCODE_START_RE.exec(src);
+    if (!match) return undefined;
+    return {
+      type: "memeSticker",
+      raw: match[0],
+      id: match[1],
+      label: match[2] ?? "",
+    };
+  },
+  renderer(token) {
+    return renderMemeStickerHtml(token.id, token.label);
+  },
+};
+
 const FILE_LINK_ICON =
   '<svg class="md-file-link-icon" viewBox="0 0 24 24" aria-hidden="true">' +
   '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/>' +
@@ -277,8 +347,26 @@ function createMarkedInstance(basePath = "", { lazyImages = false } = {}) {
   });
 
   marked.use({
-    extensions: [mathBlockExtension, mathInlineExtension],
+    extensions: [mathBlockExtension, mathInlineExtension, memeStickerExtension],
     renderer: {
+      paragraph(token) {
+        const body = this.parser.parseInline(token.tokens);
+        const tokens = Array.isArray(token.tokens) ? token.tokens : [];
+        const hasMeme = tokens.some((t) => t.type === "memeSticker");
+        const onlyMemesAndSpace =
+          hasMeme &&
+          tokens.every(
+            (t) =>
+              t.type === "memeSticker" ||
+              t.type === "br" ||
+              (t.type === "text" && !String(t.text || "").trim()),
+          );
+        if (onlyMemesAndSpace) {
+          return `<p class="meme-sticker-row">${body}</p>\n`;
+        }
+        return `<p>${body}</p>\n`;
+      },
+
       code({ text, lang }) {
         const displayLang = String(lang || "").trim().split(/\s+/)[0] || "text";
         const highlighted = highlightCodeBlock(text, displayLang);
@@ -428,6 +516,7 @@ const SANITIZE_CONFIG = {
     "loading",
     "decoding",
     "data-copy",
+    "data-meme-id",
     "data-lazy-src",
     "data-file-path",
     "data-file-base",

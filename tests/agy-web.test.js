@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -32,7 +33,19 @@ import {
   highlightCodeLines,
   parseLocalFileHref,
   renderMarkdown,
+  renderUserTextWithMemes,
 } from "../agy-web/public/markdown.js";
+import {
+  DEFAULT_CATEGORY,
+  MAX_MEME_BYTES,
+  deleteMeme,
+  getMemeImage,
+  isValidMemeId,
+  listMemes,
+  resolveMemesDir,
+  saveMeme,
+  updateMeme,
+} from "../agy-web/memes.js";
 import {
   cleanTerminalLog,
   readSessionActivity,
@@ -3036,4 +3049,335 @@ const handle = (msg) => {
     await instance.stop(true);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// Minimal valid 1x1 PNG & GIF fixtures for sticker tests
+const TINY_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6p8AAAAASUVORK5CYII=";
+const TINY_GIF_B64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+test("memes.js store handles lazy init, auto-discovery, CRUD, validation, and symlink/traversal security", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agy-web-memes-unit-"));
+  const memesDir = path.join(root, ".media", "memes");
+  const outsideFile = path.join(root, "secret.png");
+  await writeFile(outsideFile, Buffer.from(TINY_PNG_B64, "base64"));
+
+  try {
+    expect(resolveMemesDir(root)).toBe(memesDir);
+    expect(resolveMemesDir(root, "custom-memes")).toBe(path.join(root, "custom-memes"));
+    expect(isValidMemeId("happy_cat-1")).toBe(true);
+    expect(isValidMemeId("../evil")).toBe(false);
+    expect(isValidMemeId("UpperCase")).toBe(false);
+    expect(isValidMemeId("-leading-dash")).toBe(false);
+
+    // Lazy creation: reads on non-existent dir must return empty / null without creating directory
+    expect(listMemes(memesDir)).toEqual([]);
+    expect(getMemeImage(memesDir, "happy_cat")).toBeNull();
+    expect(existsSync(memesDir)).toBe(false);
+
+    // Save with explicit ID creates directory and manifest.json
+    const saved1 = saveMeme(memesDir, {
+      id: "happy_cat",
+      title: "开心猫猫",
+      category: "日常",
+      tags: ["猫", "开心", "猫"],
+      dataBase64: TINY_PNG_B64,
+      mimeType: "image/png",
+      filename: "cat.png",
+    });
+    expect(saved1.id).toBe("happy_cat");
+    expect(saved1.file).toBe("happy_cat.png");
+    expect(saved1.title).toBe("开心猫猫");
+    expect(saved1.category).toBe("日常");
+    expect(saved1.tags).toEqual(["猫", "开心"]);
+
+    // Duplicate explicit ID must fail with 409
+    let dupErr = null;
+    try {
+      saveMeme(memesDir, {
+        id: "happy_cat",
+        title: "重复",
+        dataBase64: TINY_PNG_B64,
+        mimeType: "image/png",
+      });
+    } catch (err) {
+      dupErr = err;
+    }
+    expect(dupErr?.status).toBe(409);
+
+    // Auto-generated unique slug on omitted ID and collision
+    const auto1 = saveMeme(memesDir, {
+      title: "Nice Job!",
+      dataBase64: TINY_GIF_B64,
+      mimeType: "image/gif",
+    });
+    expect(auto1.id).toBe("nice-job");
+    expect(auto1.file).toBe("nice-job.gif");
+    expect(auto1.category).toBe(DEFAULT_CATEGORY);
+
+    const auto2 = saveMeme(memesDir, {
+      title: "Nice Job!",
+      dataBase64: TINY_GIF_B64,
+      mimeType: "image/gif",
+    });
+    expect(auto2.id).toBe("nice-job-2");
+    expect(auto2.id).not.toBe(auto1.id);
+
+    // Reject disallowed MIME and invalid image bytes
+    let svgErr = null;
+    try {
+      saveMeme(memesDir, {
+        title: "svg",
+        dataBase64: Buffer.from("<svg></svg>").toString("base64"),
+        mimeType: "image/svg+xml",
+      });
+    } catch (err) {
+      svgErr = err;
+    }
+    expect(svgErr?.status).toBe(400);
+
+    // Reject oversized upload (> 10MB)
+    let bigErr = null;
+    try {
+      const oversized = Buffer.alloc(MAX_MEME_BYTES + 16, 0);
+      Buffer.from(TINY_PNG_B64, "base64").copy(oversized, 0);
+      saveMeme(memesDir, {
+        title: "huge",
+        dataBase64: oversized.toString("base64"),
+        mimeType: "image/png",
+      });
+    } catch (err) {
+      bigErr = err;
+    }
+    expect(bigErr?.status).toBe(413);
+
+    // Auto-discovery for unmanaged files (ASCII + CJK) and escaping symlink rejection
+    await writeFile(path.join(memesDir, "wave_hand.png"), Buffer.from(TINY_PNG_B64, "base64"));
+    await writeFile(path.join(memesDir, "哭哭.png"), Buffer.from(TINY_PNG_B64, "base64"));
+    await symlink(outsideFile, path.join(memesDir, "escaped.png"));
+
+    // Add a missing file entry + a traversal entry directly into manifest.json to verify safe skipping
+    const manifestPath = path.join(memesDir, "manifest.json");
+    const manifest = JSON.parse(await Bun.file(manifestPath).text());
+    manifest.memes.push(
+      { id: "ghost_meme", file: "does-not-exist.png", title: "Ghost", category: "测试", tags: [], createdAt: "" },
+      { id: "evil_link", file: "../secret.png", title: "Evil", category: "测试", tags: [], createdAt: "" },
+    );
+    await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const listed = listMemes(memesDir);
+    const ids = listed.map((m) => m.id);
+    expect(ids).toContain("happy_cat");
+    expect(ids).toContain("nice-job");
+    expect(ids).toContain("nice-job-2");
+    expect(ids).toContain("wave_hand");
+    expect(ids).not.toContain("escaped");
+    expect(ids).not.toContain("ghost_meme");
+    expect(ids).not.toContain("evil_link");
+
+    const cjkDiscovered = listed.find((m) => m.file === "哭哭.png");
+    expect(cjkDiscovered).toBeTruthy();
+    expect(isValidMemeId(cjkDiscovered.id)).toBe(true);
+    expect(cjkDiscovered.title).toBe("哭哭");
+    expect(cjkDiscovered.category).toBe(DEFAULT_CATEGORY);
+
+    expect(getMemeImage(memesDir, "../secret")).toBeNull();
+    expect(getMemeImage(memesDir, "evil_link")).toBeNull();
+    expect(getMemeImage(memesDir, "escaped")).toBeNull();
+
+    const imgInfo = getMemeImage(memesDir, "happy_cat");
+    expect(imgInfo?.mimeType).toBe("image/png");
+    expect(imgInfo?.etag).toMatch(/^W\/"\d+-\d+"$/);
+
+    // Update metadata (including auto-discovered sticker)
+    const patched = updateMeme(memesDir, "wave_hand", {
+      title: "挥手打招呼",
+      category: "问候",
+      tags: ["你好", "hi"],
+    });
+    expect(patched.title).toBe("挥手打招呼");
+    expect(patched.category).toBe("问候");
+    expect(patched.tags).toEqual(["你好", "hi"]);
+
+    // Delete meme removes both file and manifest entry
+    const del = deleteMeme(memesDir, "happy_cat");
+    expect(del).toEqual({ deleted: "happy_cat" });
+    expect(getMemeImage(memesDir, "happy_cat")).toBeNull();
+    expect(listMemes(memesDir).some((m) => m.id === "happy_cat")).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function stripQuotedAttrValues(html) {
+  return html.replace(/="[^"]*"/g, '=""');
+}
+
+test("agy-web /api/memes HTTP endpoints support list, upload, ETag 304 image serve, patch, delete, and traversal rejection", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-memes-http-"));
+  const customMemesDir = path.join(dir, "custom-stickers");
+  const mockPath = path.join(dir, "mock-acp.js");
+  await writeFile(mockPath, MOCK_ACP_SCRIPT);
+
+  const instance = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    memesDir: customMemesDir,
+    acpCommand: ["bun", mockPath],
+  });
+
+  const url = (p) => new URL(p, instance.url);
+
+  try {
+    // Static /memes-ui.js is registered and served with CSP headers
+    const uiRes = await fetch(url("/memes-ui.js"));
+    expect(uiRes.status).toBe(200);
+    expect(uiRes.headers.get("content-type")).toContain("application/javascript");
+    expect(uiRes.headers.get("content-security-policy")).toContain("script-src 'self'");
+
+    // Empty list before directory exists (does not create directory)
+    const list0Res = await fetch(url("/api/memes"));
+    expect(list0Res.status).toBe(200);
+    const list0 = await list0Res.json();
+    expect(list0).toEqual({ memes: [], dir: customMemesDir });
+    expect(existsSync(customMemesDir)).toBe(false);
+
+    // Upload sticker via POST /api/memes
+    const uploadRes = await fetch(url("/api/memes"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "cheer_cat",
+        title: "加油猫猫",
+        category: "鼓励",
+        tags: ["加油", "猫"],
+        dataBase64: TINY_PNG_B64,
+        mimeType: "image/png",
+        filename: "cheer.png",
+      }),
+    });
+    expect(uploadRes.status).toBe(201);
+    const uploaded = await uploadRes.json();
+    expect(uploaded.meme.id).toBe("cheer_cat");
+    expect(uploaded.meme.url).toBe("/api/memes/cheer_cat/image");
+
+    // Duplicate ID returns 409
+    const dupRes = await fetch(url("/api/memes"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "cheer_cat",
+        title: "重复",
+        dataBase64: TINY_PNG_B64,
+        mimeType: "image/png",
+      }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // GET /api/memes returns uploaded item with url
+    const list1 = await (await fetch(url("/api/memes"))).json();
+    expect(list1.memes).toHaveLength(1);
+    expect(list1.memes[0].url).toBe("/api/memes/cheer_cat/image");
+
+    // GET /api/memes/:id/image returns bytes, ETag, Cache-Control, and BASE_HEADERS
+    const imgRes = await fetch(url("/api/memes/cheer_cat/image"));
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers.get("content-type")).toBe("image/png");
+    expect(imgRes.headers.get("cache-control")).toBe("public, max-age=3600");
+    expect(imgRes.headers.get("x-content-type-options")).toBe("nosniff");
+    const etag = imgRes.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const imgBytes = Buffer.from(await imgRes.arrayBuffer());
+    expect(imgBytes.equals(Buffer.from(TINY_PNG_B64, "base64"))).toBe(true);
+
+    // Conditional request with If-None-Match returns 304
+    const notModRes = await fetch(url("/api/memes/cheer_cat/image"), {
+      headers: { "If-None-Match": etag },
+    });
+    expect(notModRes.status).toBe(304);
+
+    // Path traversal & invalid IDs rejected
+    expect((await fetch(url("/api/memes/..%2F..%2Fetc%2Fpasswd/image"))).status).toBe(400);
+    expect((await fetch(url("/api/memes/INVALID_ID/image"))).status).toBe(400);
+    expect((await fetch(url("/api/memes/nonexistent_id/image"))).status).toBe(404);
+    expect((await fetch(url("/api/memes/..%2Fsecret"), { method: "DELETE" })).status).toBe(400);
+
+    // PATCH /api/memes/:id updates metadata
+    const patchRes = await fetch(url("/api/memes/cheer_cat"), {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "超棒猫猫", category: "夸夸", tags: ["棒"] }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = await patchRes.json();
+    expect(patched.meme.title).toBe("超棒猫猫");
+    expect(patched.meme.category).toBe("夸夸");
+    expect(patched.meme.tags).toEqual(["棒"]);
+
+    // DELETE /api/memes/:id removes meme
+    const delRes = await fetch(url("/api/memes/cheer_cat"), { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+    expect(await delRes.json()).toEqual({ deleted: "cheer_cat" });
+    expect((await fetch(url("/api/memes/cheer_cat/image"))).status).toBe(404);
+  } finally {
+    await instance.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("markdown.js renders [meme:...] shortcodes safely outside code and escapes XSS", () => {
+  // Basic standalone sticker
+  const basic = renderMarkdown("[meme:happy_cat]");
+  expect(basic).toContain('<p class="meme-sticker-row">');
+  expect(basic).toContain('class="meme-sticker"');
+  expect(basic).toContain('data-meme-id="happy_cat"');
+  expect(basic).toContain('src="/api/memes/happy_cat/image"');
+  expect(basic).toContain('alt="happy_cat"');
+  expect(basic).toContain('loading="lazy"');
+  expect(basic).toContain('<span class="meme-sticker-fallback">[meme:happy_cat]</span>');
+  expect(basic).not.toContain("onerror=");
+  expect(basic).not.toContain("onclick=");
+
+  // With custom label and surrounding text
+  const labeled = renderMarkdown("好耶 [meme:happy_cat|开心猫猫]！");
+  expect(labeled).not.toContain("meme-sticker-row");
+  expect(labeled).toContain('alt="开心猫猫"');
+  expect(labeled).toContain("好耶 ");
+
+  // Ignored inside inline code and fenced code blocks
+  const inlineCode = renderMarkdown("用 `[meme:happy_cat]` 发送，真正发送：[meme:real_cat|真猫]");
+  expect(inlineCode).toContain("<code>[meme:happy_cat]</code>");
+  expect(inlineCode).toContain('data-meme-id="real_cat"');
+  expect(inlineCode).not.toContain('data-meme-id="happy_cat"');
+
+  const fencedCode = renderMarkdown("```md\n[meme:inside_fence|不应渲染]\n```\n\n[meme:outside_fence]");
+  expect(fencedCode).toContain("[meme:inside_fence|不应渲染]");
+  expect(fencedCode).not.toContain('data-meme-id="inside_fence"');
+  expect(fencedCode).toContain('data-meme-id="outside_fence"');
+
+  // Invalid IDs are left untouched
+  const invalid = renderMarkdown("[meme:../etc/passwd] [meme:UPPER_CASE]");
+  expect(invalid).not.toContain("meme-sticker");
+  expect(invalid).toContain("[meme:../etc/passwd]");
+
+  // XSS attempts in label are safely escaped inside alt="..." and have no executable attributes
+  const xss = renderMarkdown('[meme:cat_1|" onerror="alert(1)" onclick="alert(2)<script>alert(3)</script>]');
+  expect(xss).toContain('data-meme-id="cat_1"');
+  expect(xss).toContain('alt="&quot; onerror=&quot;alert(1)&quot; onclick=&quot;alert(2)&lt;script&gt;alert(3)&lt;/script&gt;"');
+  expect(xss).not.toContain("<script>");
+  const strippedAttrs = stripQuotedAttrValues(xss);
+  expect(strippedAttrs).not.toMatch(/\sonerror\s*=/i);
+  expect(strippedAttrs).not.toMatch(/\sonclick\s*=/i);
+
+  // User text renderer escapes surrounding HTML and detects sticker-only messages
+  const userMixed = renderUserTextWithMemes('<img src=x onerror=alert(1)> 哈哈 [meme:cat_1|猫猫]');
+  expect(userMixed.hasMemes).toBe(true);
+  expect(userMixed.isStickerOnly).toBe(false);
+  expect(userMixed.html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+  expect(userMixed.html).toContain('data-meme-id="cat_1"');
+
+  const userOnly = renderUserTextWithMemes("  [meme:cat_1|猫猫]  ");
+  expect(userOnly.hasMemes).toBe(true);
+  expect(userOnly.isStickerOnly).toBe(true);
 });

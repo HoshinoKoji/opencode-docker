@@ -6,6 +6,15 @@ import { parseArgs } from "node:util";
 import { AcpBridge } from "./acp-bridge.js";
 import { listLocalDirectory, openRawLocalFile, readLocalFile } from "./local-files.js";
 import {
+  deleteMeme,
+  getMemeImage,
+  isValidMemeId,
+  listMemes,
+  resolveMemesDir,
+  saveMeme,
+  updateMeme,
+} from "./memes.js";
+import {
   activitySignature,
   readSessionActivity,
   readSubagentDetail,
@@ -23,6 +32,7 @@ const STATIC_FILES = new Map([
   ["/ask-question.js", { file: "ask-question.js", type: "application/javascript; charset=utf-8" }],
   ["/gif-storyboard.js", { file: "gif-storyboard.js", type: "application/javascript; charset=utf-8" }],
   ["/markdown.js", { file: "markdown.js", type: "application/javascript; charset=utf-8" }],
+  ["/memes-ui.js", { file: "memes-ui.js", type: "application/javascript; charset=utf-8" }],
   ["/styles.css", { file: "styles.css", type: "text/css; charset=utf-8" }],
   ["/manifest.json", { file: "manifest.json", type: "application/manifest+json; charset=utf-8" }],
   ["/icon.svg", { file: "icon.svg", type: "image/svg+xml" }],
@@ -143,7 +153,38 @@ function etagMatches(req, etag) {
     .some((part) => part === "*" || normalize(part) === target);
 }
 
-async function readJsonBody(req) {
+function decodePathSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    const err = new Error("路径参数编码无效。");
+    err.status = 400;
+    throw err;
+  }
+}
+
+async function readJsonBody(req, { maxBytes = 0 } = {}) {
+  if (maxBytes > 0) {
+    const contentLength = Number(req.headers.get("content-length") || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      const err = new Error("请求体超过允许大小限制。");
+      err.status = 413;
+      throw err;
+    }
+    const buf = new Uint8Array(await req.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      const err = new Error("请求体超过允许大小限制。");
+      err.status = 413;
+      throw err;
+    }
+    try {
+      return JSON.parse(new TextDecoder().decode(buf));
+    } catch {
+      const err = new Error("请求体不是合法 JSON。");
+      err.status = 400;
+      throw err;
+    }
+  }
   try {
     return await req.json();
   } catch {
@@ -173,6 +214,7 @@ export function startAgyWeb(options = {}) {
   const host = options.host ?? DEFAULT_HOST;
   const port = options.port ?? DEFAULT_PORT;
   const cwd = path.resolve(options.cwd || process.cwd());
+  const memesDir = resolveMemesDir(cwd, options.memesDir || "");
   const brainRoot = options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
   const bootTimeIso = typeof options.bootTimeIso === "string" ? options.bootTimeIso : "";
   const extraRoots = Array.isArray(options.extraRoots) ? options.extraRoots : [];
@@ -332,7 +374,7 @@ export function startAgyWeb(options = {}) {
             req,
             url,
             bridge,
-            { cwd, brainRoot, extraRoots, restrictToRoots, bootTimeIso },
+            { cwd, brainRoot, memesDir, extraRoots, restrictToRoots, bootTimeIso },
             authResult.setCookie,
           );
         } catch (err) {
@@ -465,9 +507,81 @@ export function startAgyWeb(options = {}) {
 }
 
 async function handleApi(req, url, bridge, fileContext, setCookie) {
-  const { cwd: defaultCwd, brainRoot, extraRoots = [], restrictToRoots = false, bootTimeIso = "" } = fileContext;
+  const {
+    cwd: defaultCwd,
+    brainRoot,
+    memesDir = resolveMemesDir(defaultCwd),
+    extraRoots = [],
+    restrictToRoots = false,
+    bootTimeIso = "",
+  } = fileContext;
   const { pathname } = url;
   const method = req.method;
+
+  if (pathname === "/api/memes" && method === "GET") {
+    const memes = listMemes(memesDir).map((m) => ({
+      ...m,
+      url: `/api/memes/${encodeURIComponent(m.id)}/image`,
+    }));
+    return jsonResponse({ memes, dir: memesDir }, { setCookie });
+  }
+
+  if (pathname === "/api/memes" && method === "POST") {
+    const body = await readJsonBody(req, { maxBytes: 16 * 1024 * 1024 });
+    const saved = saveMeme(memesDir, body);
+    const meme = {
+      ...saved,
+      url: `/api/memes/${encodeURIComponent(saved.id)}/image`,
+    };
+    return jsonResponse({ meme }, { status: 201, setCookie });
+  }
+
+  const memeImageMatch = pathname.match(/^\/api\/memes\/([^/]+)\/image$/);
+  if (memeImageMatch && (method === "GET" || method === "HEAD")) {
+    const id = decodePathSegment(memeImageMatch[1]);
+    if (!isValidMemeId(id)) {
+      return jsonResponse({ error: "非法的表情包 ID。" }, { status: 400, setCookie });
+    }
+    const info = getMemeImage(memesDir, id);
+    if (!info) {
+      return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+    }
+    const headers = {
+      ...BASE_HEADERS,
+      "Content-Type": info.mimeType,
+      "Cache-Control": "public, max-age=3600",
+      ETag: info.etag,
+    };
+    if (setCookie) headers["Set-Cookie"] = setCookie;
+    if (etagMatches(req, info.etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(method === "HEAD" ? null : Bun.file(info.filePath), { headers });
+  }
+
+  const memeItemMatch = pathname.match(/^\/api\/memes\/([^/]+)$/);
+  if (memeItemMatch && method === "PATCH") {
+    const id = decodePathSegment(memeItemMatch[1]);
+    if (!isValidMemeId(id)) {
+      return jsonResponse({ error: "非法的表情包 ID。" }, { status: 400, setCookie });
+    }
+    const body = await readJsonBody(req);
+    const updated = updateMeme(memesDir, id, body);
+    const meme = {
+      ...updated,
+      url: `/api/memes/${encodeURIComponent(updated.id)}/image`,
+    };
+    return jsonResponse({ meme }, { setCookie });
+  }
+
+  if (memeItemMatch && method === "DELETE") {
+    const id = decodePathSegment(memeItemMatch[1]);
+    if (!isValidMemeId(id)) {
+      return jsonResponse({ error: "非法的表情包 ID。" }, { status: 400, setCookie });
+    }
+    const result = deleteMeme(memesDir, id);
+    return jsonResponse(result, { setCookie });
+  }
 
   if (pathname === "/api/files/list" && method === "GET") {
     const rawPath = url.searchParams.get("path") || "";
@@ -705,6 +819,7 @@ if (import.meta.main) {
       host: { type: "string" },
       port: { type: "string" },
       cwd: { type: "string" },
+      "memes-dir": { type: "string" },
       agent: { type: "string" },
       username: { type: "string" },
       password: { type: "string" },
@@ -719,6 +834,7 @@ if (import.meta.main) {
     throw new Error(`Invalid port: ${port}`);
   }
   const cwd = values.cwd ?? process.env.AGY_WEB_CWD ?? process.env.OPENCODE_WORKING_DIR ?? process.cwd();
+  const memesDir = resolveMemesDir(cwd, values["memes-dir"] ?? process.env.AGY_WEB_MEMES_DIR ?? "");
   const agent = values.agent ?? process.env.AGY_WEB_AGENT ?? "";
   const username = values.username ?? process.env.AGY_WEB_USERNAME ?? process.env.OPENCODE_SERVER_USERNAME ?? "";
   const password = values["no-auth"]
@@ -728,7 +844,7 @@ if (import.meta.main) {
   const restrictToRoots = Boolean(values["restrict-files"] || restrictEnv === "1" || restrictEnv === "true");
 
   const bootTimeIso = detectSystemBootTimeIso();
-  const instance = startAgyWeb({ host, port, cwd, agent, username, password, restrictToRoots, bootTimeIso });
+  const instance = startAgyWeb({ host, port, cwd, memesDir, agent, username, password, restrictToRoots, bootTimeIso });
   const authLabel = password ? "Basic Auth enabled" : "no auth";
   console.log(`Agy WebUI listening on http://${host}:${instance.port} (cwd=${cwd}, ${authLabel})`);
 

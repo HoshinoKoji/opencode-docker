@@ -101,12 +101,19 @@
 
       <footer class="composer-wrap">
         <div id="slash-menu" class="slash-menu" hidden></div>
+        <div id="meme-picker-backdrop" class="meme-picker-backdrop" hidden></div>
+        <section id="meme-picker" class="meme-picker" role="dialog" aria-label="表情包" hidden></section>
         <div id="attachment-strip" class="attachment-strip" hidden></div>
         <form id="composer-form" class="composer-box">
           <input id="image-input" type="file" accept="image/*" multiple hidden>
-          <button id="attach-btn" class="icon-btn composer-btn" type="button" title="添加图片" aria-label="添加图片">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5" fill="currentColor" stroke="none"/><path d="m21 16-4.5-4.5a1.5 1.5 0 0 0-2.1 0L7 19"/></svg>
-          </button>
+          <div class="composer-tools">
+            <button id="attach-btn" class="icon-btn composer-btn" type="button" title="添加图片" aria-label="添加图片">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5" fill="currentColor" stroke="none"/><path d="m21 16-4.5-4.5a1.5 1.5 0 0 0-2.1 0L7 19"/></svg>
+            </button>
+            <button id="meme-picker-btn" class="icon-btn composer-btn" type="button" title="表情包" aria-label="表情包" aria-expanded="false" aria-controls="meme-picker">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r="1.2" fill="currentColor" stroke="none"/><path d="M8.5 14.5c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2"/></svg>
+            </button>
+          </div>
           <textarea
             id="prompt-input"
             class="prompt-input"

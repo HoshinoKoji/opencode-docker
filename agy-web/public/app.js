@@ -8,7 +8,14 @@ import {
   validateAskQuestionDraft,
 } from "./ask-question.js";
 import { buildGifStoryboardInBrowser, detectImageMimeFromBytes } from "./gif-storyboard.js";
-import { LAZY_IMAGE_PLACEHOLDER, escapeHtml, highlightCodeLines, renderMarkdown } from "./markdown.js";
+import {
+  LAZY_IMAGE_PLACEHOLDER,
+  escapeHtml,
+  highlightCodeLines,
+  renderMarkdown,
+  renderUserTextWithMemes,
+} from "./markdown.js";
+import { createMemePicker } from "./memes-ui.js";
 
 const MESSAGE_PAGE_SIZE = 30;
 const MAX_CONCURRENT_IMAGES = 4;
@@ -107,10 +114,13 @@ const el = {
   scrollBottomBtn: document.getElementById("scroll-bottom-btn"),
   permissionsDock: document.getElementById("permissions-dock"),
   slashMenu: document.getElementById("slash-menu"),
+  memePickerBackdrop: document.getElementById("meme-picker-backdrop"),
+  memePicker: document.getElementById("meme-picker"),
   attachmentStrip: document.getElementById("attachment-strip"),
   composerForm: document.getElementById("composer-form"),
   imageInput: document.getElementById("image-input"),
   attachBtn: document.getElementById("attach-btn"),
+  memePickerBtn: document.getElementById("meme-picker-btn"),
   promptInput: document.getElementById("prompt-input"),
   sendBtn: document.getElementById("send-btn"),
   stopBtn: document.getElementById("stop-btn"),
@@ -3080,7 +3090,8 @@ function updateItemElement(wrap, item) {
       wrap.appendChild(bubble);
     }
     bubble.innerHTML = "";
-    if (Array.isArray(item.images) && item.images.length) {
+    const hasImages = Array.isArray(item.images) && item.images.length > 0;
+    if (hasImages) {
       const strip = document.createElement("div");
       strip.className = "msg-images";
       const isOptimistic = item.id === "__optimistic__";
@@ -3096,11 +3107,20 @@ function updateItemElement(wrap, item) {
       }
       bubble.appendChild(strip);
     }
+    let stickerOnly = false;
     if (item.text) {
       const textDiv = document.createElement("div");
-      textDiv.textContent = item.text;
+      const rendered = renderUserTextWithMemes(item.text);
+      if (rendered.hasMemes) {
+        textDiv.className = rendered.isStickerOnly ? "msg-user-text meme-sticker-row" : "msg-user-text";
+        textDiv.innerHTML = rendered.html;
+        stickerOnly = rendered.isStickerOnly && !hasImages;
+      } else {
+        textDiv.textContent = item.text;
+      }
       bubble.appendChild(textDiv);
     }
+    bubble.classList.toggle("msg-user-sticker-only", stickerOnly);
     bubble.dataset.rendered = "1";
     syncUserMeta(wrap, item);
     if (!suppressImageObserve) imageLoader.observeContainer(wrap);
@@ -5060,6 +5080,7 @@ document.addEventListener("keydown", (ev) => {
     else if (!el.activitySheet.hidden) closeActivityDetail();
     else if (!el.quotaSheet.hidden) closeQuotaSheet();
     else if (!el.configSheet.hidden) closeConfigSheet();
+    else if (memePicker.isOpen()) memePicker.close();
     return;
   }
   if (!el.lightboxBackdrop.hidden && !activeConfirmResolver) {
@@ -5094,6 +5115,28 @@ el.scrollBottomBtn.addEventListener("click", () => {
   scrollToBottom(true);
 });
 
+el.messages.addEventListener(
+  "error",
+  (ev) => {
+    const img = ev.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains("meme-sticker-img")) return;
+    const sticker = img.closest(".meme-sticker");
+    if (sticker) sticker.classList.add("is-missing");
+  },
+  true,
+);
+
+el.messages.addEventListener(
+  "load",
+  (ev) => {
+    const img = ev.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains("meme-sticker-img")) return;
+    const sticker = img.closest(".meme-sticker");
+    if (sticker) sticker.classList.remove("is-missing");
+  },
+  true,
+);
+
 el.messages.addEventListener("click", async (ev) => {
   const fileTrigger = ev.target.closest("a.md-file-link, .tool-open-file-btn, .tool-file-path.clickable");
   if (fileTrigger && fileTrigger.dataset.filePath) {
@@ -5108,8 +5151,12 @@ el.messages.addEventListener("click", async (ev) => {
     return;
   }
 
-  const clickableImg = ev.target.closest(".msg-images img, img.md-inline-img");
+  const clickableImg = ev.target.closest(".msg-images img, img.md-inline-img, img.meme-sticker-img");
   if (clickableImg) {
+    if (clickableImg.classList.contains("meme-sticker-img")) {
+      const sticker = clickableImg.closest(".meme-sticker");
+      if (sticker?.classList.contains("is-missing")) return;
+    }
     if (clickableImg.classList.contains("lazy-error")) {
       imageLoader.loadNow(clickableImg);
       return;
@@ -5121,9 +5168,13 @@ el.messages.addEventListener("click", async (ev) => {
       clickableImg.currentSrc ||
       clickableImg.src;
     if (!resolvedSrc || resolvedSrc === LAZY_IMAGE_PLACEHOLDER) return;
+    const memeId = clickableImg.closest(".meme-sticker")?.dataset.memeId || "";
     openLightbox({
       src: resolvedSrc,
-      caption: clickableImg.alt && clickableImg.alt !== "attachment" ? clickableImg.alt : (filePath || "图片预览"),
+      caption:
+        clickableImg.alt && clickableImg.alt !== "attachment"
+          ? clickableImg.alt
+          : (filePath || memeId || "图片预览"),
       downloadUrl: filePath
         ? `/api/files/raw?path=${encodeURIComponent(filePath)}&download=1`
         : resolvedSrc,
@@ -5161,6 +5212,30 @@ el.attachBtn.addEventListener("click", () => el.imageInput.click());
 el.imageInput.addEventListener("change", () => {
   addImageFiles(el.imageInput.files);
   el.imageInput.value = "";
+});
+
+const memePicker = createMemePicker({
+  triggerBtn: el.memePickerBtn,
+  popoverEl: el.memePicker,
+  backdropEl: el.memePickerBackdrop,
+  api,
+  askConfirm,
+  showToast,
+  onSelectShortcode(shortcode) {
+    const hasText = Boolean(el.promptInput.value.trim());
+    const hasAttachments = state.attachments.length > 0;
+    if (!hasText && !hasAttachments && !state.sending) {
+      sendPromptPayload({ text: shortcode, images: [], clearComposer: false });
+      return;
+    }
+    const cur = el.promptInput.value;
+    const sep = cur && !/\s$/.test(cur) ? " " : "";
+    el.promptInput.value = `${cur}${sep}${shortcode}`;
+    autoResizeInput();
+    el.promptInput.focus();
+    const end = el.promptInput.value.length;
+    el.promptInput.setSelectionRange(end, end);
+  },
 });
 
 el.promptInput.addEventListener("paste", (ev) => {
