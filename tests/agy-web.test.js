@@ -3352,7 +3352,7 @@ test("markdown.js renders [meme:...] shortcodes safely outside code and escapes 
   expect(inlineCode).not.toContain('data-meme-id="happy_cat"');
 
   const fencedCode = renderMarkdown("```md\n[meme:inside_fence|不应渲染]\n```\n\n[meme:outside_fence]");
-  expect(fencedCode).toContain("[meme:inside_fence|不应渲染]");
+  expect(fencedCode.replace(/<[^>]+>/g, "")).toContain("[meme:inside_fence|不应渲染]");
   expect(fencedCode).not.toContain('data-meme-id="inside_fence"');
   expect(fencedCode).toContain('data-meme-id="outside_fence"');
 
@@ -3380,4 +3380,35 @@ test("markdown.js renders [meme:...] shortcodes safely outside code and escapes 
   const userOnly = renderUserTextWithMemes("  [meme:cat_1|猫猫]  ");
   expect(userOnly.hasMemes).toBe(true);
   expect(userOnly.isStickerOnly).toBe(true);
+});
+
+test("markdown code blocks omit DOMPurify-fragile data-copy attribute and preserve verbatim code", async () => {
+  const trickyCode = [
+    "<!-- comment -->",
+    "flowchart LR",
+    "  A[Start] --> B[End]",
+    "<script>if (arr[i]>0) alert(\"a & b\");</script>",
+    "<style>a > b {}</style>",
+  ].join("\n");
+  const html = renderMarkdown("```html\n" + trickyCode + "\n```");
+  expect(html).toContain('<button class="copy-code-btn" type="button">复制</button>');
+  expect(html).not.toContain("data-copy=");
+
+  const match = html.match(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/);
+  expect(match).not.toBeNull();
+  const decoded = match[1]
+    .replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/g, "'")
+    .replace(/&amp;/g, "&");
+  expect(decoded).toBe(trickyCode);
+
+  // Verify app.js routes all clipboard writes through copyTextToClipboard with execCommand fallback.
+  const appSource = await Bun.file(path.join(import.meta.dir, "..", "agy-web", "public", "app.js")).text();
+  const directClipboardCalls = appSource.match(/navigator\.clipboard\.writeText\s*\(/g) || [];
+  expect(directClipboardCalls.length).toBe(1);
+  expect(appSource).toContain("function fallbackCopyText(");
+  expect(appSource).toContain("function resolveCopyButtonText(");
 });

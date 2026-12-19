@@ -2461,6 +2461,120 @@ function describeToolCall(item) {
   };
 }
 
+const copyResetTimers = new WeakMap();
+
+function fallbackCopyText(rawText) {
+  const value = String(rawText ?? "");
+  const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const selection = typeof window.getSelection === "function" ? window.getSelection() : null;
+  const savedRanges = [];
+  if (selection && selection.rangeCount > 0) {
+    for (let i = 0; i < selection.rangeCount; i++) {
+      savedRanges.push(selection.getRangeAt(i).cloneRange());
+    }
+  }
+
+  const ta = document.createElement("textarea");
+  ta.value = value;
+  ta.setAttribute("readonly", "");
+  ta.setAttribute("aria-hidden", "true");
+  ta.inputMode = "none";
+  ta.style.position = "fixed";
+  ta.style.top = "0";
+  ta.style.left = "0";
+  ta.style.width = "2em";
+  ta.style.height = "2em";
+  ta.style.padding = "0";
+  ta.style.border = "0";
+  ta.style.outline = "none";
+  ta.style.boxShadow = "none";
+  ta.style.background = "transparent";
+  ta.style.opacity = "0";
+  ta.style.fontSize = "16px";
+  ta.style.pointerEvents = "none";
+
+  document.body.appendChild(ta);
+
+  let copied = false;
+  try {
+    const isIOS =
+      /iP(ad|hone|od)/i.test(navigator.userAgent || "") ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (isIOS) {
+      ta.contentEditable = "true";
+      ta.readOnly = false;
+      ta.focus({ preventScroll: true });
+      const range = document.createRange();
+      range.selectNodeContents(ta);
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      ta.setSelectionRange(0, value.length);
+    } else {
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+    }
+    copied = Boolean(document.execCommand && document.execCommand("copy"));
+  } catch {
+    copied = false;
+  } finally {
+    ta.remove();
+    if (selection) {
+      try {
+        selection.removeAllRanges();
+        for (const r of savedRanges) selection.addRange(r);
+      } catch {
+        // Ignore selection restoration errors.
+      }
+    }
+    if (activeEl && document.contains(activeEl)) {
+      try {
+        activeEl.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus restoration errors.
+      }
+    }
+  }
+  return copied;
+}
+
+async function copyTextToClipboard(rawText) {
+  const text = String(rawText ?? "");
+  if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to synchronous execCommand copy below.
+    }
+  }
+  if (fallbackCopyText(text)) return true;
+  throw new Error("Clipboard copy failed");
+}
+
+function resolveCopyButtonText(btn) {
+  if (!btn) return "";
+  if (typeof btn.dataset.copy === "string") return btn.dataset.copy;
+  const codeEl = btn.closest(".code-block")?.querySelector("pre code");
+  return codeEl ? (codeEl.textContent ?? "") : "";
+}
+
+function flashCopyButton(btn, labelEl = btn) {
+  if (!btn || !labelEl) return;
+  const origLabel = btn.dataset.origLabel || labelEl.textContent || "复制";
+  btn.dataset.origLabel = origLabel;
+  labelEl.textContent = "已复制";
+  const prevTimer = copyResetTimers.get(btn);
+  if (prevTimer) clearTimeout(prevTimer);
+  const timer = setTimeout(() => {
+    labelEl.textContent = origLabel;
+    copyResetTimers.delete(btn);
+  }, 1400);
+  copyResetTimers.set(btn, timer);
+}
+
 function makeCopyBtn(rawText) {
   const btn = document.createElement("button");
   btn.type = "button";
@@ -3055,10 +3169,27 @@ function syncUserMeta(wrap, item) {
       if (t) meta.prepend(t);
     }
   }
-  if (item.id && item.id !== "__optimistic__" && !meta.querySelector(".msg-action-btn")) {
+  const showCopy = Boolean((item.text || "").trim());
+  let copyBtn = meta.querySelector(".copy-msg-btn");
+  if (showCopy) {
+    if (!copyBtn) {
+      copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "msg-action-btn copy-msg-btn";
+      copyBtn.title = "复制这条消息内容";
+      copyBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>' +
+        "<span>复制</span>";
+      meta.appendChild(copyBtn);
+    }
+    copyBtn.dataset.copy = item.text || "";
+  } else if (copyBtn) {
+    copyBtn.remove();
+  }
+  if (item.id && item.id !== "__optimistic__" && !meta.querySelector(".rewind-msg-btn")) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "msg-action-btn";
+    btn.className = "msg-action-btn rewind-msg-btn";
     btn.title = "回溯到此处，清除之后跑偏的上下文";
     btn.innerHTML =
       '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>' +
@@ -4799,12 +4930,9 @@ el.refreshActivityBtn.addEventListener("click", () => refreshActivityDetail({ si
 el.activitySheetBody.addEventListener("click", async (ev) => {
   const copyBtn = ev.target.closest(".copy-code-btn");
   if (!copyBtn) return;
-  const origLabel = copyBtn.dataset.origLabel || copyBtn.textContent || "复制";
-  copyBtn.dataset.origLabel = origLabel;
   try {
-    await navigator.clipboard.writeText(copyBtn.dataset.copy || "");
-    copyBtn.textContent = "已复制";
-    setTimeout(() => (copyBtn.textContent = origLabel), 1400);
+    await copyTextToClipboard(resolveCopyButtonText(copyBtn));
+    flashCopyButton(copyBtn);
   } catch {
     showToast("复制失败，请手动选中");
   }
@@ -4865,7 +4993,7 @@ el.fileCopyPathBtn.addEventListener("click", async () => {
       : `#L${fb.lineStart}`
     : "";
   try {
-    await navigator.clipboard.writeText(`${data.path}${lineSuffix}`);
+    await copyTextToClipboard(`${data.path}${lineSuffix}`);
     showToast("已复制文件路径");
   } catch {
     showToast("复制失败，请手动选中");
@@ -4875,9 +5003,8 @@ el.fileViewerContent.addEventListener("click", async (ev) => {
   const copyBtn = ev.target.closest(".copy-code-btn");
   if (copyBtn) {
     try {
-      await navigator.clipboard.writeText(copyBtn.dataset.copy || "");
-      copyBtn.textContent = "已复制";
-      setTimeout(() => (copyBtn.textContent = "复制"), 1400);
+      await copyTextToClipboard(resolveCopyButtonText(copyBtn));
+      flashCopyButton(copyBtn);
     } catch {
       showToast("复制失败，请手动选中");
     }
@@ -4892,10 +5019,10 @@ el.fileViewerContent.addEventListener("click", async (ev) => {
       state.fileBrowser.lineEnd = ln;
       renderFileViewer();
       try {
-        await navigator.clipboard.writeText(`${state.fileBrowser.fileData.path}#L${ln}`);
+        await copyTextToClipboard(`${state.fileBrowser.fileData.path}#L${ln}`);
         showToast(`已复制第 ${ln} 行路径`);
       } catch {
-        // Ignore clipboard denial on non-HTTPS LAN origins; highlighting still works.
+        // Highlighting still works even if clipboard access is blocked.
       }
     }
     return;
@@ -5185,12 +5312,8 @@ el.messages.addEventListener("click", async (ev) => {
   const copyMsgBtn = ev.target.closest(".copy-msg-btn");
   if (copyMsgBtn) {
     try {
-      await navigator.clipboard.writeText(copyMsgBtn.dataset.copy || "");
-      const span = copyMsgBtn.querySelector("span");
-      if (span) {
-        span.textContent = "已复制";
-        setTimeout(() => (span.textContent = "复制"), 1400);
-      }
+      await copyTextToClipboard(copyMsgBtn.dataset.copy || "");
+      flashCopyButton(copyMsgBtn, copyMsgBtn.querySelector("span") || copyMsgBtn);
     } catch {
       showToast("复制失败，请手动选中");
     }
@@ -5200,9 +5323,8 @@ el.messages.addEventListener("click", async (ev) => {
   const btn = ev.target.closest(".copy-code-btn");
   if (!btn) return;
   try {
-    await navigator.clipboard.writeText(btn.dataset.copy || "");
-    btn.textContent = "已复制";
-    setTimeout(() => (btn.textContent = "复制"), 1400);
+    await copyTextToClipboard(resolveCopyButtonText(btn));
+    flashCopyButton(btn);
   } catch {
     showToast("复制失败，请手动选中");
   }

@@ -372,7 +372,7 @@ function createMarkedInstance(basePath = "", { lazyImages = false } = {}) {
         const highlighted = highlightCodeBlock(text, displayLang);
         return (
           `<div class="code-block"><div class="code-header"><span>${escapeHtml(displayLang)}</span>` +
-          `<button class="copy-code-btn" type="button" data-copy="${escapeHtml(text)}">复制</button></div>` +
+          `<button class="copy-code-btn" type="button">复制</button></div>` +
           `<pre><code class="hljs language-${escapeHtml(displayLang)}">${highlighted}</code></pre></div>\n`
         );
       },
