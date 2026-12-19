@@ -5,6 +5,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { AcpBridge } from "./acp-bridge.js";
 import { listLocalDirectory, openRawLocalFile, readLocalFile } from "./local-files.js";
+import { saveUploadedFiles } from "./uploads.js";
 import {
   deleteMeme,
   getMemeImage,
@@ -33,6 +34,7 @@ const STATIC_FILES = new Map([
   ["/gif-storyboard.js", { file: "gif-storyboard.js", type: "application/javascript; charset=utf-8" }],
   ["/markdown.js", { file: "markdown.js", type: "application/javascript; charset=utf-8" }],
   ["/memes-ui.js", { file: "memes-ui.js", type: "application/javascript; charset=utf-8" }],
+  ["/upload-helpers.js", { file: "upload-helpers.js", type: "application/javascript; charset=utf-8" }],
   ["/styles.css", { file: "styles.css", type: "text/css; charset=utf-8" }],
   ["/manifest.json", { file: "manifest.json", type: "application/manifest+json; charset=utf-8" }],
   ["/icon.svg", { file: "icon.svg", type: "image/svg+xml" }],
@@ -215,6 +217,7 @@ export function startAgyWeb(options = {}) {
   const port = options.port ?? DEFAULT_PORT;
   const cwd = path.resolve(options.cwd || process.cwd());
   const memesDir = resolveMemesDir(cwd, options.memesDir || "");
+  const uploadsDir = typeof options.uploadsDir === "string" ? options.uploadsDir : "";
   const brainRoot = options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
   const bootTimeIso = typeof options.bootTimeIso === "string" ? options.bootTimeIso : "";
   const extraRoots = Array.isArray(options.extraRoots) ? options.extraRoots : [];
@@ -374,7 +377,7 @@ export function startAgyWeb(options = {}) {
             req,
             url,
             bridge,
-            { cwd, brainRoot, memesDir, extraRoots, restrictToRoots, bootTimeIso },
+            { cwd, brainRoot, memesDir, uploadsDir, extraRoots, restrictToRoots, bootTimeIso },
             authResult.setCookie,
           );
         } catch (err) {
@@ -511,6 +514,7 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
     cwd: defaultCwd,
     brainRoot,
     memesDir = resolveMemesDir(defaultCwd),
+    uploadsDir = "",
     extraRoots = [],
     restrictToRoots = false,
     bootTimeIso = "",
@@ -581,6 +585,36 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
     }
     const result = deleteMeme(memesDir, id);
     return jsonResponse(result, { setCookie });
+  }
+
+  if (pathname === "/api/files/upload" && method === "POST") {
+    let formData;
+    try {
+      formData = await req.formData();
+    } catch {
+      const err = new Error("上传请求必须为合法的 multipart/form-data。");
+      err.status = 400;
+      throw err;
+    }
+    const fileEntries = [];
+    for (const [key, value] of formData.entries()) {
+      if ((key === "file" || key === "files") && value && typeof value === "object" && typeof value.arrayBuffer === "function") {
+        fileEntries.push(value);
+      }
+    }
+    const cwdField = formData.get("cwd");
+    const requestedCwd =
+      typeof cwdField === "string" && cwdField.trim()
+        ? cwdField.trim()
+        : (url.searchParams.get("cwd") || "");
+    const result = await saveUploadedFiles(fileEntries, {
+      defaultCwd,
+      requestedCwd,
+      uploadsDir,
+      extraRoots,
+      restrictToRoots,
+    });
+    return jsonResponse(result, { status: 201, setCookie });
   }
 
   if (pathname === "/api/files/list" && method === "GET") {
@@ -820,6 +854,7 @@ if (import.meta.main) {
       port: { type: "string" },
       cwd: { type: "string" },
       "memes-dir": { type: "string" },
+      "uploads-dir": { type: "string" },
       agent: { type: "string" },
       username: { type: "string" },
       password: { type: "string" },
@@ -835,6 +870,7 @@ if (import.meta.main) {
   }
   const cwd = values.cwd ?? process.env.AGY_WEB_CWD ?? process.env.OPENCODE_WORKING_DIR ?? process.cwd();
   const memesDir = resolveMemesDir(cwd, values["memes-dir"] ?? process.env.AGY_WEB_MEMES_DIR ?? "");
+  const uploadsDir = values["uploads-dir"] ?? process.env.AGY_WEB_UPLOADS_DIR ?? "";
   const agent = values.agent ?? process.env.AGY_WEB_AGENT ?? "";
   const username = values.username ?? process.env.AGY_WEB_USERNAME ?? process.env.OPENCODE_SERVER_USERNAME ?? "";
   const password = values["no-auth"]
@@ -844,7 +880,7 @@ if (import.meta.main) {
   const restrictToRoots = Boolean(values["restrict-files"] || restrictEnv === "1" || restrictEnv === "true");
 
   const bootTimeIso = detectSystemBootTimeIso();
-  const instance = startAgyWeb({ host, port, cwd, memesDir, agent, username, password, restrictToRoots, bootTimeIso });
+  const instance = startAgyWeb({ host, port, cwd, memesDir, uploadsDir, agent, username, password, restrictToRoots, bootTimeIso });
   const authLabel = password ? "Basic Auth enabled" : "no auth";
   console.log(`Agy WebUI listening on http://${host}:${instance.port} (cwd=${cwd}, ${authLabel})`);
 

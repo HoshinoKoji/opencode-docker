@@ -33,8 +33,17 @@ import {
   highlightCodeLines,
   parseLocalFileHref,
   renderMarkdown,
+  renderUserMessageParts,
   renderUserTextWithMemes,
 } from "../agy-web/public/markdown.js";
+import {
+  computeImageResizeDimensions,
+  extractFileAttachmentsFromText,
+  formatFileBytes,
+  formatPromptWithUploadedFiles,
+  resolveWorkspaceFileInputAccept,
+} from "../agy-web/public/upload-helpers.js";
+import { sanitizeUploadFilename, saveUploadedFiles } from "../agy-web/uploads.js";
 import {
   DEFAULT_CATEGORY,
   MAX_MEME_BYTES,
@@ -3411,4 +3420,202 @@ test("markdown code blocks omit DOMPurify-fragile data-copy attribute and preser
   expect(directClipboardCalls.length).toBe(1);
   expect(appSource).toContain("function fallbackCopyText(");
   expect(appSource).toContain("function resolveCopyButtonText(");
+});
+
+test("computeImageResizeDimensions preserves readability on tall screenshots while capping normal photos", () => {
+  const normalPhoto = computeImageResizeDimensions(4000, 3000);
+  expect(normalPhoto.isLongImage).toBe(false);
+  expect(normalPhoto.width).toBe(1600);
+  expect(normalPhoto.height).toBe(1200);
+
+  const phoneShot = computeImageResizeDimensions(1170, 2532);
+  expect(phoneShot.isLongImage).toBe(false);
+  expect(phoneShot.height).toBe(1600);
+  expect(phoneShot.width).toBeGreaterThanOrEqual(730);
+
+  const tallZhihu = computeImageResizeDimensions(1080, 6000);
+  expect(tallZhihu.isLongImage).toBe(true);
+  expect(tallZhihu.width).toBe(720);
+  expect(tallZhihu.height).toBe(4000);
+
+  const ultraTall = computeImageResizeDimensions(1080, 15000);
+  expect(ultraTall.isLongImage).toBe(true);
+  expect(ultraTall.height).toBe(8192);
+  expect(ultraTall.width).toBeGreaterThanOrEqual(580);
+
+  const narrowLong = computeImageResizeDimensions(600, 4000);
+  expect(narrowLong.isLongImage).toBe(true);
+  expect(narrowLong.width).toBe(600);
+  expect(narrowLong.height).toBe(4000);
+});
+
+test("workspace file upload tags format, extract, and coexist with meme shortcodes", () => {
+  expect(formatFileBytes(0)).toBe("0 B");
+  expect(formatFileBytes(512)).toBe("512 B");
+  expect(formatFileBytes(14336)).toBe("14 KB");
+  expect(formatFileBytes(2.5 * 1024 * 1024)).toBe("2.5 MB");
+
+  const combined = formatPromptWithUploadedFiles("帮我迁进 Folia Neo [meme:cat_1|猫猫]", [
+    { relativePath: ".uploads/测度论_(GTM_282).tex", size: 14336 },
+    { relativePath: ".uploads/notes.md", size: 2048 },
+  ]);
+  expect(combined).toBe(
+    "[file:.uploads/测度论_(GTM_282).tex|14 KB]\n[file:.uploads/notes.md|2 KB]\n帮我迁进 Folia Neo [meme:cat_1|猫猫]",
+  );
+
+  const parts = renderUserMessageParts(combined);
+  expect(parts.files).toEqual([
+    { path: ".uploads/测度论_(GTM_282).tex", name: "测度论_(GTM_282).tex", sizeLabel: "14 KB" },
+    { path: ".uploads/notes.md", name: "notes.md", sizeLabel: "2 KB" },
+  ]);
+  expect(parts.text).toBe("帮我迁进 Folia Neo [meme:cat_1|猫猫]");
+  expect(parts.hasMemes).toBe(true);
+  expect(parts.isStickerOnly).toBe(false);
+
+  const fileOnly = extractFileAttachmentsFromText("[file:.uploads/archive.zip|3.2 MB]");
+  expect(fileOnly.files).toHaveLength(1);
+  expect(fileOnly.remainingText).toBe("");
+
+  const androidAccept = resolveWorkspaceFileInputAccept(
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36",
+  );
+  expect(androidAccept).toContain("application/octet-stream");
+  expect(androidAccept).not.toContain("image/*");
+  expect(androidAccept).not.toContain("video/*");
+  expect(resolveWorkspaceFileInputAccept("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")).toBe("");
+});
+
+test("sanitizeUploadFilename and saveUploadedFiles preserve lossless bytes and guard security boundaries", async () => {
+  expect(sanitizeUploadFilename("测度论习题_(GTM_282).tex")).toBe("测度论习题_(GTM_282).tex");
+  expect(sanitizeUploadFilename("../../etc/passwd")).toBe("passwd");
+  expect(sanitizeUploadFilename("C:\\Users\\test\\.env")).toBe("env");
+  expect(sanitizeUploadFilename("[weird|name].md")).toBe("_weird_name_.md");
+  expect(sanitizeUploadFilename("...")).toBe("upload");
+
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "agy-web-uploads-"));
+  const outsideDir = await mkdtemp(path.join(os.tmpdir(), "agy-web-outside-"));
+  try {
+    const texBytes = new TextEncoder().encode("\\section{测度论}\n$T^{-1}(B) = t + B$\n");
+    const first = await saveUploadedFiles(
+      [{ name: "gtm282.tex", type: "text/x-tex", size: texBytes.byteLength, arrayBuffer: async () => texBytes.buffer }],
+      { defaultCwd: tmpRoot },
+    );
+    expect(first.relativeDir).toBe(".uploads");
+    expect(first.files).toHaveLength(1);
+    expect(first.files[0].relativePath).toBe(".uploads/gtm282.tex");
+    expect(await Bun.file(first.files[0].path).text()).toBe("\\section{测度论}\n$T^{-1}(B) = t + B$\n");
+
+    // Uploading same filename must auto-increment instead of overwriting.
+    const secondBytes = new TextEncoder().encode("second version");
+    const second = await saveUploadedFiles(
+      [{ name: "gtm282.tex", size: secondBytes.byteLength, arrayBuffer: async () => secondBytes.buffer }],
+      { defaultCwd: tmpRoot },
+    );
+    expect(second.files[0].name).toBe("gtm282-2.tex");
+    expect(await Bun.file(first.files[0].path).text()).toBe("\\section{测度论}\n$T^{-1}(B) = t + B$\n");
+    expect(await Bun.file(second.files[0].path).text()).toBe("second version");
+
+    // Reject oversized file.
+    await expect(
+      saveUploadedFiles(
+        [{ name: "huge.bin", size: 2048, arrayBuffer: async () => new Uint8Array(2048).buffer }],
+        { defaultCwd: tmpRoot, maxFileBytes: 1024 },
+      ),
+    ).rejects.toMatchObject({ status: 413 });
+
+    // Reject symlinked .uploads escaping workspace.
+    const symlinkWs = await mkdtemp(path.join(os.tmpdir(), "agy-web-symlink-ws-"));
+    try {
+      await symlink(outsideDir, path.join(symlinkWs, ".uploads"));
+      await expect(
+        saveUploadedFiles(
+          [{ name: "escape.txt", size: 2, arrayBuffer: async () => new Uint8Array([65, 66]).buffer }],
+          { defaultCwd: symlinkWs },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+    } finally {
+      await rm(symlinkWs, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("HTTP /api/files/upload saves arbitrary lossless files to workspace .uploads and serves separated UI", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "agy-web-upload-http-"));
+  const outsideDir = await mkdtemp(path.join(os.tmpdir(), "agy-web-upload-outside-"));
+  const mockScriptPath = path.join(tmpDir, "mock-acp.js");
+  await writeFile(mockScriptPath, MOCK_ACP_SCRIPT, "utf8");
+
+  const inst = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: tmpDir,
+    brainRoot: path.join(tmpDir, "brain"),
+    restrictToRoots: true,
+    acpCommand: ["bun", mockScriptPath],
+  });
+
+  try {
+    // Single attach menu button opens separated image vs file inputs and static upload-helpers.js is served.
+    const htmlRes = await fetch(`${inst.url}/`);
+    expect(htmlRes.status).toBe(200);
+    const html = await htmlRes.text();
+    expect(html).toContain('id="image-input" type="file" accept="image/*"');
+    expect(html).toContain('id="file-input" type="file" multiple hidden');
+    expect(html).toContain('id="attach-menu"');
+    expect(html).toContain('id="attach-image-opt"');
+    expect(html).toContain('id="attach-file-opt"');
+    expect(html).not.toContain('id="attach-file-btn"');
+
+    const helperRes = await fetch(`${inst.url}/upload-helpers.js`);
+    expect(helperRes.status).toBe(200);
+    expect(await helperRes.text()).toContain("computeImageResizeDimensions");
+
+    // Multipart upload of LaTeX + lossless raw PNG bytes.
+    const rawPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const form = new FormData();
+    form.append("cwd", tmpDir);
+    form.append("files", new File(["\\begin{theorem}GTM 282\\end{theorem}\n"], "测度论.tex", { type: "text/x-tex" }));
+    form.append("files", new File([rawPng], "long-shot.png", { type: "image/png" }));
+
+    const uploadRes = await fetch(`${inst.url}/api/files/upload`, {
+      method: "POST",
+      body: form,
+    });
+    expect(uploadRes.status).toBe(201);
+    const body = await uploadRes.json();
+    expect(body.relativeDir).toBe(".uploads");
+    expect(body.files).toHaveLength(2);
+    expect(body.files[0].relativePath).toBe(".uploads/测度论.tex");
+    expect(body.files[1].relativePath).toBe(".uploads/long-shot.png");
+
+    // Verify lossless PNG bytes and readable .tex preview via /api/files/read.
+    const storedPng = new Uint8Array(await Bun.file(body.files[1].path).arrayBuffer());
+    expect(Array.from(storedPng)).toEqual(Array.from(rawPng));
+
+    const readRes = await fetch(
+      `${inst.url}/api/files/read?path=${encodeURIComponent(body.files[0].relativePath)}`,
+    );
+    expect(readRes.status).toBe(200);
+    const readData = await readRes.json();
+    expect(readData.kind).toBe("text");
+    expect(readData.language).toBe("latex");
+    expect(readData.content).toContain("GTM 282");
+
+    // Reject upload targeting outside workspace when restrictToRoots=true.
+    const badForm = new FormData();
+    badForm.append("cwd", outsideDir);
+    badForm.append("files", new File(["nope"], "nope.txt"));
+    const badRes = await fetch(`${inst.url}/api/files/upload`, {
+      method: "POST",
+      body: badForm,
+    });
+    expect(badRes.status).toBe(403);
+  } finally {
+    await inst.stop(true);
+    await rm(tmpDir, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+  }
 });

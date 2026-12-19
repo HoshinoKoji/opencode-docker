@@ -1,4 +1,5 @@
 import { DOMPurify, Marked, hljs, katex } from "./vendor/libs.js";
+import { extractFileAttachmentsFromText } from "./upload-helpers.js";
 
 export function escapeHtml(str) {
   return String(str ?? "")
@@ -305,6 +306,16 @@ export function renderUserTextWithMemes(raw) {
     html,
     hasMemes,
     isStickerOnly: hasMemes && !hasNonSpaceText,
+  };
+}
+
+export function renderUserMessageParts(raw) {
+  const { files, remainingText } = extractFileAttachmentsFromText(raw);
+  const rendered = renderUserTextWithMemes(remainingText);
+  return {
+    files,
+    text: remainingText,
+    ...rendered,
   };
 }
 

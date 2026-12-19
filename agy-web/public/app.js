@@ -13,9 +13,15 @@ import {
   escapeHtml,
   highlightCodeLines,
   renderMarkdown,
-  renderUserTextWithMemes,
+  renderUserMessageParts,
 } from "./markdown.js";
 import { createMemePicker } from "./memes-ui.js";
+import {
+  computeImageResizeDimensions,
+  formatFileBytes,
+  formatPromptWithUploadedFiles,
+  resolveWorkspaceFileInputAccept,
+} from "./upload-helpers.js";
 
 const MESSAGE_PAGE_SIZE = 30;
 const MAX_CONCURRENT_IMAGES = 4;
@@ -56,6 +62,7 @@ const state = {
   reconnectTimer: null,
   pingTimer: null,
   attachments: [],
+  fileAttachments: [],
   askQuestionDrafts: new Map(),
   sending: false,
   autoScroll: true,
@@ -119,7 +126,11 @@ const el = {
   attachmentStrip: document.getElementById("attachment-strip"),
   composerForm: document.getElementById("composer-form"),
   imageInput: document.getElementById("image-input"),
+  fileInput: document.getElementById("file-input"),
   attachBtn: document.getElementById("attach-btn"),
+  attachMenu: document.getElementById("attach-menu"),
+  attachImageOpt: document.getElementById("attach-image-opt"),
+  attachFileOpt: document.getElementById("attach-file-opt"),
   memePickerBtn: document.getElementById("meme-picker-btn"),
   promptInput: document.getElementById("prompt-input"),
   sendBtn: document.getElementById("send-btn"),
@@ -3238,16 +3249,49 @@ function updateItemElement(wrap, item) {
       }
       bubble.appendChild(strip);
     }
+    const parts = renderUserMessageParts(item.text || "");
+    const pendingFiles = Array.isArray(item.pendingFiles) ? item.pendingFiles : [];
+    const fileItems = [
+      ...parts.files.map((f) => ({ ...f, pending: false })),
+      ...pendingFiles.map((f) => ({
+        path: "",
+        name: f.name || "file",
+        sizeLabel: Number.isFinite(f.size) ? formatFileBytes(f.size) : "",
+        pending: true,
+      })),
+    ];
+    const hasFiles = fileItems.length > 0;
+    if (hasFiles) {
+      const fileStrip = document.createElement("div");
+      fileStrip.className = "msg-files";
+      for (const f of fileItems) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = f.pending ? "msg-file-chip is-pending" : "msg-file-chip";
+        if (f.path) {
+          chip.dataset.filePath = f.path;
+          chip.title = `点击查看工作区文件：${f.path}`;
+        } else {
+          chip.disabled = true;
+          chip.title = f.name;
+        }
+        chip.innerHTML =
+          '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>' +
+          `<span class="msg-file-chip-name">${escapeHtml(f.name)}</span>` +
+          (f.sizeLabel ? `<span class="msg-file-chip-meta">${escapeHtml(f.sizeLabel)}</span>` : "");
+        fileStrip.appendChild(chip);
+      }
+      bubble.appendChild(fileStrip);
+    }
     let stickerOnly = false;
-    if (item.text) {
+    if (parts.text) {
       const textDiv = document.createElement("div");
-      const rendered = renderUserTextWithMemes(item.text);
-      if (rendered.hasMemes) {
-        textDiv.className = rendered.isStickerOnly ? "msg-user-text meme-sticker-row" : "msg-user-text";
-        textDiv.innerHTML = rendered.html;
-        stickerOnly = rendered.isStickerOnly && !hasImages;
+      if (parts.hasMemes) {
+        textDiv.className = parts.isStickerOnly ? "msg-user-text meme-sticker-row" : "msg-user-text";
+        textDiv.innerHTML = parts.html;
+        stickerOnly = parts.isStickerOnly && !hasImages && !hasFiles;
       } else {
-        textDiv.textContent = item.text;
+        textDiv.textContent = parts.text;
       }
       bubble.appendChild(textDiv);
     }
@@ -4187,6 +4231,7 @@ async function rewindToMessage(messageId) {
     el.promptInput.value = data.draft?.text || "";
     autoResizeInput();
     state.attachments = Array.isArray(data.draft?.images) ? data.draft.images : [];
+    state.fileAttachments = [];
     renderAttachments();
 
     await refreshSessions();
@@ -4306,7 +4351,7 @@ function formatBytesKb(base64Len) {
 
 function renderAttachments() {
   el.attachmentStrip.innerHTML = "";
-  if (!state.attachments.length) {
+  if (!state.attachments.length && !state.fileAttachments.length) {
     el.attachmentStrip.hidden = true;
     updateComposerDisabled();
     return;
@@ -4343,6 +4388,29 @@ function renderAttachments() {
     box.appendChild(rm);
     el.attachmentStrip.appendChild(box);
   });
+
+  state.fileAttachments.forEach((att, index) => {
+    const box = document.createElement("div");
+    box.className = "attachment-file";
+    box.title = `${att.name}（将原样上传至工作区 .uploads/）`;
+    box.innerHTML =
+      '<span class="attachment-file-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg></span>' +
+      '<div class="attachment-file-meta">' +
+      `<span class="attachment-file-name">${escapeHtml(att.name)}</span>` +
+      `<span class="attachment-file-sub">${escapeHtml(formatFileBytes(att.size))} · .uploads/</span>` +
+      "</div>";
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "attachment-remove";
+    rm.textContent = "×";
+    rm.addEventListener("click", () => {
+      state.fileAttachments.splice(index, 1);
+      renderAttachments();
+    });
+    box.appendChild(rm);
+    el.attachmentStrip.appendChild(box);
+  });
+
   updateComposerDisabled();
 }
 
@@ -4365,7 +4433,6 @@ function base64ToUint8Array(base64) {
 }
 
 async function prepareImageFile(file) {
-  const MAX_EDGE = 1600;
   const COMPRESS_THRESHOLD = 450 * 1024;
   const rawDataUrl = await readFileAsDataUrl(file);
   const rawBase64 = rawDataUrl.split(",")[1] || "";
@@ -4408,10 +4475,9 @@ async function prepareImageFile(file) {
       elImg.onerror = () => reject(new Error("decode failed"));
       elImg.src = rawDataUrl;
     });
-    const maxDim = Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height);
-    const scale = maxDim > MAX_EDGE ? MAX_EDGE / maxDim : 1;
-    const w = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
-    const h = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    const { width: w, height: h, isLongImage } = computeImageResizeDimensions(natW, natH);
 
     const canvas = document.createElement("canvas");
     canvas.width = w;
@@ -4419,7 +4485,7 @@ async function prepareImageFile(file) {
     const ctx = canvas.getContext("2d");
     ctx.drawImage(img, 0, 0, w, h);
 
-    const compressedUrl = canvas.toDataURL("image/jpeg", 0.86);
+    const compressedUrl = canvas.toDataURL("image/jpeg", isLongImage ? 0.9 : 0.86);
     const compressedBase64 = compressedUrl.split(",")[1] || "";
     if (compressedBase64 && compressedBase64.length < rawBase64.length) {
       return { name: file.name, mimeType: "image/jpeg", data: compressedBase64 };
@@ -4429,6 +4495,30 @@ async function prepareImageFile(file) {
   }
 
   return { name: file.name, mimeType: effectiveMime, data: rawBase64 };
+}
+
+function addWorkspaceFiles(fileList) {
+  const MAX_FILES = 20;
+  const MAX_BYTES = 100 * 1024 * 1024;
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+
+  for (const file of files) {
+    if (state.fileAttachments.length >= MAX_FILES) {
+      showToast(`单次最多附加 ${MAX_FILES} 个文件`);
+      break;
+    }
+    if (file.size > MAX_BYTES) {
+      showToast(`文件 ${file.name} 超过 100MB，已跳过`);
+      continue;
+    }
+    state.fileAttachments.push({
+      file,
+      name: file.name || "upload",
+      size: Number(file.size) || 0,
+    });
+  }
+  renderAttachments();
 }
 
 async function addImageFiles(fileList) {
@@ -4524,27 +4614,59 @@ function postJsonWithProgress(url, payload, onProgress) {
   });
 }
 
+function postFormDataWithProgress(url, formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url, true);
+    xhr.withCredentials = true;
+    xhr.upload.addEventListener("progress", (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    });
+    xhr.addEventListener("load", () => {
+      let data = {};
+      try {
+        data = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        data = {};
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        reject(new Error(data.error || `HTTP ${xhr.status}`));
+      }
+    });
+    xhr.addEventListener("error", () => reject(new Error("网络错误，文件上传中断")));
+    xhr.addEventListener("abort", () => reject(new Error("文件上传已取消")));
+    xhr.send(formData);
+  });
+}
+
 function removeOptimisticBubble() {
   const opt = el.messages.querySelector('[data-optimistic="1"]');
   if (opt) opt.remove();
 }
 
-async function sendPromptPayload({ text, images = [], clearComposer = false } = {}) {
+async function sendPromptPayload({ text, images = [], files = [], clearComposer = false } = {}) {
   if (state.sending) return false;
   const optimisticImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
-  if (!String(text || "").trim() && !images.length) return false;
+  const pendingFiles = Array.isArray(files) ? files : [];
+  if (!String(text || "").trim() && !images.length && !pendingFiles.length) return false;
   if (!state.currentSessionId) {
     await createNewSession();
   }
   if (!state.currentSessionId) return false;
 
   const savedAttachments = clearComposer ? [...state.attachments] : [];
+  const savedFiles = clearComposer ? [...state.fileAttachments] : [];
   state.sending = true;
   if (clearComposer) {
     el.promptInput.value = "";
     autoResizeInput();
     el.slashMenu.hidden = true;
     state.attachments = [];
+    state.fileAttachments = [];
     renderAttachments();
   }
   refreshAskQuestionCards();
@@ -4559,6 +4681,7 @@ async function sendPromptPayload({ text, images = [], clearComposer = false } = 
     type: "user",
     text,
     images: optimisticImages,
+    pendingFiles,
     timestamp: new Date().toISOString(),
   });
   optNode.dataset.optimistic = "1";
@@ -4567,7 +4690,10 @@ async function sendPromptPayload({ text, images = [], clearComposer = false } = 
     bubble.classList.add("optimistic");
     const statusLine = document.createElement("div");
     statusLine.className = "msg-upload-status";
-    statusLine.innerHTML = `<span class="spinner"></span><span class="upload-label">${images.length ? "正在上传图片 0%…" : "正在发送…"}</span>`;
+    const initialLabel = pendingFiles.length
+      ? "正在上传文件 0%…"
+      : (images.length ? "正在上传图片 0%…" : "正在发送…");
+    statusLine.innerHTML = `<span class="spinner"></span><span class="upload-label">${initialLabel}</span>`;
     bubble.appendChild(statusLine);
   }
   el.messages.appendChild(optNode);
@@ -4575,9 +4701,27 @@ async function sendPromptPayload({ text, images = [], clearComposer = false } = 
   scrollToBottom(true);
 
   let ok = false;
+  let finalText = text;
+  let filesUploaded = false;
   try {
+    if (pendingFiles.length > 0) {
+      const formData = new FormData();
+      const targetCwd = state.snapshot?.cwd || state.defaultCwd || "";
+      if (targetCwd) formData.append("cwd", targetCwd);
+      for (const f of pendingFiles) {
+        formData.append("files", f.file, f.name);
+      }
+      const uploaded = await postFormDataWithProgress("/api/files/upload", formData, (pct) => {
+        const label = pct < 100 ? `正在上传文件 ${pct}%…` : "文件已落盘，正在发送…";
+        const labelEl = optNode.querySelector(".upload-label");
+        if (labelEl) labelEl.textContent = label;
+      });
+      finalText = formatPromptWithUploadedFiles(text, uploaded?.files || []);
+      filesUploaded = true;
+    }
+
     const endpoint = `/api/sessions/${encodeURIComponent(state.currentSessionId)}/prompt`;
-    await postJsonWithProgress(endpoint, { text, images }, (pct) => {
+    await postJsonWithProgress(endpoint, { text: finalText, images }, (pct) => {
       if (!images.length) return;
       const label = pct < 100 ? `正在上传图片 ${pct}%…` : "上传完成，等待响应…";
       const labelEl = optNode.querySelector(".upload-label");
@@ -4589,8 +4733,9 @@ async function sendPromptPayload({ text, images = [], clearComposer = false } = 
     setLiveStatus("");
     showToast(`发送失败：${err.message}`);
     if (clearComposer) {
-      el.promptInput.value = text;
+      el.promptInput.value = filesUploaded ? finalText : text;
       state.attachments = savedAttachments;
+      state.fileAttachments = filesUploaded ? [] : savedFiles;
       renderAttachments();
       autoResizeInput();
     }
@@ -4634,7 +4779,8 @@ async function sendCurrentPrompt() {
       ...(modelImage ? { modelImage } : {}),
     });
   }
-  await sendPromptPayload({ text, images, clearComposer: true });
+  const files = [...state.fileAttachments];
+  await sendPromptPayload({ text, images, files, clearComposer: true });
 }
 
 async function cancelCurrentPrompt() {
@@ -4807,6 +4953,27 @@ function handleWsMessage(msg) {
           const srvUrl = srvImgs[i]?.url;
           if (srvUrl) imgEl.dataset.fullUrl = srvUrl;
         });
+        // Upgrade any pending workspace-file chips with their persisted server paths.
+        const srvFiles = renderUserMessageParts(msg.userItem.text || "").files;
+        if (srvFiles.length > 0 && bubble.querySelector(".msg-file-chip.is-pending")) {
+          const oldStrip = bubble.querySelector(".msg-files");
+          const newStrip = document.createElement("div");
+          newStrip.className = "msg-files";
+          for (const f of srvFiles) {
+            const chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "msg-file-chip";
+            chip.dataset.filePath = f.path;
+            chip.title = `点击查看工作区文件：${f.path}`;
+            chip.innerHTML =
+              '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>' +
+              `<span class="msg-file-chip-name">${escapeHtml(f.name)}</span>` +
+              (f.sizeLabel ? `<span class="msg-file-chip-meta">${escapeHtml(f.sizeLabel)}</span>` : "");
+            newStrip.appendChild(chip);
+          }
+          if (oldStrip) oldStrip.replaceWith(newStrip);
+          else bubble.prepend(newStrip);
+        }
       }
       syncUserMeta(optNode, msg.userItem);
       const list = state.snapshot.messages;
@@ -5207,6 +5374,7 @@ document.addEventListener("keydown", (ev) => {
     else if (!el.activitySheet.hidden) closeActivityDetail();
     else if (!el.quotaSheet.hidden) closeQuotaSheet();
     else if (!el.configSheet.hidden) closeConfigSheet();
+    else if (el.attachMenu && !el.attachMenu.hidden) closeAttachMenu();
     else if (memePicker.isOpen()) memePicker.close();
     return;
   }
@@ -5265,7 +5433,7 @@ el.messages.addEventListener(
 );
 
 el.messages.addEventListener("click", async (ev) => {
-  const fileTrigger = ev.target.closest("a.md-file-link, .tool-open-file-btn, .tool-file-path.clickable");
+  const fileTrigger = ev.target.closest("a.md-file-link, .tool-open-file-btn, .tool-file-path.clickable, .msg-file-chip");
   if (fileTrigger && fileTrigger.dataset.filePath) {
     ev.preventDefault();
     const start = fileTrigger.dataset.lineStart ? Number(fileTrigger.dataset.lineStart) : null;
@@ -5330,10 +5498,62 @@ el.messages.addEventListener("click", async (ev) => {
   }
 });
 
-el.attachBtn.addEventListener("click", () => el.imageInput.click());
+function closeAttachMenu() {
+  if (!el.attachMenu || el.attachMenu.hidden) return;
+  el.attachMenu.hidden = true;
+  el.attachBtn?.classList.remove("active");
+  el.attachBtn?.setAttribute("aria-expanded", "false");
+}
+
+function toggleAttachMenu() {
+  if (!el.attachMenu) {
+    el.imageInput.click();
+    return;
+  }
+  const willOpen = el.attachMenu.hidden;
+  if (willOpen) {
+    if (memePicker.isOpen()) memePicker.close();
+    el.slashMenu.hidden = true;
+    el.attachMenu.hidden = false;
+    el.attachBtn?.classList.add("active");
+    el.attachBtn?.setAttribute("aria-expanded", "true");
+  } else {
+    closeAttachMenu();
+  }
+}
+
+el.attachBtn.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  toggleAttachMenu();
+});
+el.attachImageOpt?.addEventListener("click", () => {
+  closeAttachMenu();
+  el.imageInput.click();
+});
+el.attachFileOpt?.addEventListener("click", () => {
+  closeAttachMenu();
+  el.fileInput.click();
+});
+el.memePickerBtn?.addEventListener("click", () => closeAttachMenu());
+document.addEventListener("click", (ev) => {
+  if (!el.attachMenu || el.attachMenu.hidden) return;
+  if (el.attachMenu.contains(ev.target) || el.attachBtn.contains(ev.target)) return;
+  closeAttachMenu();
+});
+
 el.imageInput.addEventListener("change", () => {
   addImageFiles(el.imageInput.files);
   el.imageInput.value = "";
+});
+
+const workspaceFileAccept = resolveWorkspaceFileInputAccept(navigator.userAgent);
+if (workspaceFileAccept && el.fileInput) {
+  el.fileInput.setAttribute("accept", workspaceFileAccept);
+}
+
+el.fileInput.addEventListener("change", () => {
+  addWorkspaceFiles(el.fileInput.files);
+  el.fileInput.value = "";
 });
 
 const memePicker = createMemePicker({
@@ -5345,7 +5565,7 @@ const memePicker = createMemePicker({
   showToast,
   onSelectShortcode(shortcode) {
     const hasText = Boolean(el.promptInput.value.trim());
-    const hasAttachments = state.attachments.length > 0;
+    const hasAttachments = state.attachments.length > 0 || state.fileAttachments.length > 0;
     if (!hasText && !hasAttachments && !state.sending) {
       sendPromptPayload({ text: shortcode, images: [], clearComposer: false });
       return;
@@ -5360,9 +5580,55 @@ const memePicker = createMemePicker({
   },
 });
 
+function splitPastedOrDroppedFiles(fileList) {
+  const imageFiles = [];
+  const otherFiles = [];
+  for (const f of Array.from(fileList || [])) {
+    if (!f) continue;
+    if (f.type?.startsWith("image/") || /\.(png|jpe?g|gif|webp)$/i.test(f.name || "")) {
+      imageFiles.push(f);
+    } else {
+      otherFiles.push(f);
+    }
+  }
+  return { imageFiles, otherFiles };
+}
+
 el.promptInput.addEventListener("paste", (ev) => {
   const files = ev.clipboardData?.files;
-  if (files && files.length) addImageFiles(files);
+  if (files && files.length) {
+    const { imageFiles, otherFiles } = splitPastedOrDroppedFiles(files);
+    if (imageFiles.length) addImageFiles(imageFiles);
+    if (otherFiles.length) addWorkspaceFiles(otherFiles);
+  }
+});
+
+let dragOverDepth = 0;
+el.composerForm.addEventListener("dragenter", (ev) => {
+  if (!ev.dataTransfer?.types?.includes("Files")) return;
+  ev.preventDefault();
+  dragOverDepth++;
+  el.composerForm.classList.add("drag-over");
+});
+el.composerForm.addEventListener("dragover", (ev) => {
+  if (!ev.dataTransfer?.types?.includes("Files")) return;
+  ev.preventDefault();
+  ev.dataTransfer.dropEffect = "copy";
+});
+el.composerForm.addEventListener("dragleave", () => {
+  dragOverDepth = Math.max(0, dragOverDepth - 1);
+  if (dragOverDepth === 0) el.composerForm.classList.remove("drag-over");
+});
+el.composerForm.addEventListener("drop", (ev) => {
+  ev.preventDefault();
+  dragOverDepth = 0;
+  el.composerForm.classList.remove("drag-over");
+  const files = ev.dataTransfer?.files;
+  if (files && files.length) {
+    const { imageFiles, otherFiles } = splitPastedOrDroppedFiles(files);
+    if (imageFiles.length) addImageFiles(imageFiles);
+    if (otherFiles.length) addWorkspaceFiles(otherFiles);
+  }
 });
 
 el.promptInput.addEventListener("input", () => {

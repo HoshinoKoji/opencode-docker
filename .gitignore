@@ -6,6 +6,7 @@ MEMORY.md
 .memory-db/
 .memory-sync/
 .memory-exports/
+.uploads/
 *.sqlite
 *.sqlite-*
 .env
