@@ -329,6 +329,42 @@ test("hook-agy-session-start returns read-only SessionStart injectSteps and resp
   expect(boundedMsg).toContain("[truncated at 320 chars;");
   expect(boundedMsg.endsWith("</workspace_memory_boot>")).toBe(true);
 
+  // Structural truncation preserves Topic cards and fair per-space summaries before trimming recent records.
+  expect(call(["topic-upsert", "--space=shared", "--input=-"], JSON.stringify({
+    slug: "shared-guide",
+    title: "Shared Guide",
+    summary: "Keep shared topic card visible.",
+    content: "# Shared Guide\nDetails.",
+  })).status).toBe(0);
+  expect(call(["topic-upsert", "--space=private", "--input=-"], JSON.stringify({
+    slug: "private-memes",
+    title: "Private Memes",
+    summary: "Keep private topic card visible.",
+    content: "# Private Memes\nDetails.",
+  })).status).toBe(0);
+  for (let i = 1; i <= 5; i += 1) {
+    expect(call(["record", "--space=shared", "--input=-", `--request-id=hook-shared-${i}`], JSON.stringify({
+      ...record,
+      topic: `shared-rec-${i}`,
+      conclusion: `Shared long recent record ${i} ` + "x".repeat(180),
+    })).status).toBe(0);
+    expect(call(["record", "--space=private", "--input=-", `--request-id=hook-private-${i}`], JSON.stringify({
+      ...record,
+      topic: `private-rec-${i}`,
+      conclusion: `Private long recent record ${i} ` + "y".repeat(180),
+    })).status).toBe(0);
+  }
+  const structured = call(["hook-agy-session-start", "--space=both", "--limit=1200"], hookStdin);
+  expect(structured.status).toBe(0);
+  const structuredMsg = JSON.parse(structured.stdout).injectSteps[0].systemMessage.systemMessage;
+  expect(structuredMsg.length).toBeLessThanOrEqual(1200);
+  expect(structuredMsg).toContain("[truncated at 1200 chars;");
+  expect(structuredMsg.endsWith("</workspace_memory_boot>")).toBe(true);
+  expect(structuredMsg).toContain("topic-shared-guide.md");
+  expect(structuredMsg).toContain("topic-private-memes.md");
+  expect(structuredMsg).toContain("shared-pref");
+  expect(structuredMsg).toContain("private-pref");
+
   // Unsupported flags fail with USAGE (exit 2).
   expect(call(["hook-agy-session-start", "--section=Summary"]).status).toBe(2);
 });
