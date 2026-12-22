@@ -44,7 +44,7 @@ This project defines three switchable custom primary agents: `serious` (the defa
 - Use `memory_topic_upsert` (CLI: `topic-upsert`) for durable reference cards, `topic-<slug>.md` in the selected space. Recall lists their metadata separately from recent session records. Read the full card before replacing it and supply `expectedRevision`; omit the revision only on creation. Cards support section reads/updates and explicit revision-checked v2 deletion under the same consent rules as session records. For a batch of disjoint sections in one document, read every target at the same revision and use `memory_update` with `edits: [{section, content}, ...]` instead of top-level `content` or `section`. Upgrade the code on all participating devices and relays before syncing topic cards.
 - Shared memory (`serious` and `build` read and write; `casual` and `plan` may read): logical paths `.sessions/MEMORY.md`, `.sessions/YYYY-MM-DD-<topic>.md`, and derived `.sessions/INDEX.md`. Tools accept the logical name `MEMORY.md`. Explicit import accepts legacy root `MEMORY.md` or canonical `.sessions/MEMORY.md` and rejects both existing together, even if identical or empty. Runtime reads never discover either source path.
 - Private `casual` memory (read and written by `casual`): `.sessions/casual/MEMORY.md`, `.sessions/casual/YYYY-MM-DD-<topic>.md`, and `.sessions/casual/INDEX.md`. `serious`, `build`, and `plan` do not access this subdirectory.
-- Use a short English or pinyin slug for each record's topic; if that slug is already used on the same day, choose another unique one. YAML frontmatter stores `schema_version: 1`, stable `id`, `type` (`session` or `long_term`), `date`, `topic`, `summary`, `created_at`, and `updated_at`; `preferences` is optional. Quote dates/timestamps as strings. Keep substantive discussion in the Markdown body. Indexes are derived in **reverse chronological order**, one line per record: `date | filename topic | summary | preferences`; store lasting information in records, not only in INDEX.md. Keep only still-relevant entries in long-term memory; mark obsolete entries as “deprecated” in place rather than deleting them.
+- Use a short English or pinyin slug for each record's topic; if that slug is already used on the same day, choose another unique one. YAML frontmatter stores `schema_version: 1`, stable `id`, `type` (`session` or `long_term`), `date`, `topic`, `summary`, `created_at`, and `updated_at`; `preferences` is optional. Quote dates/timestamps as strings. Keep substantive discussion in the Markdown body. Indexes are derived in **reverse chronological order**, one line per record: `date | filename | summary | preferences`; store lasting information in records, not only in INDEX.md. Keep only still-relevant entries in long-term memory; mark obsolete entries as “deprecated” in place rather than deleting them.
 
 ### At the start of each session (`serious`, `casual`, `build`, and `plan`; proactively, without prompting)
 When the chat-profile plugin supplies a `<workspace_memory_boot>` system context, it fulfills the startup recall below. Use that startup snapshot for navigation, and read current details/revisions on demand. With no boot context, use the usual recall workflow. `autoRecall` is opt-in outside the chat profile.
@@ -89,7 +89,9 @@ preferences: "<optional key preferences>"
 - Rationale and tradeoffs:
 - Outcome and follow-up:
 
-## Decisions and Next Steps
+## Decisions
+
+## Next steps
 ```
 
 ### Principles

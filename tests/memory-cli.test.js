@@ -297,7 +297,9 @@ test("hook-agy-session-start returns read-only SessionStart injectSteps and resp
   await writeFile(path.join(root, ".sessions/MEMORY.md"), "# Shared\n## Summary\nshared-pref\n## Detail\nshared-hidden\n");
   await writeFile(path.join(root, ".sessions/casual/MEMORY.md"), "# Private\n## 速览摘要\nprivate-pref\n## 正文\nprivate-hidden\n");
   expect(call(["import", "--source", root, "--space=both"]).status).toBe(0);
-  expect(call(["record", "--space=private", "--input=-", "--request-id=hook-rec-1"], JSON.stringify(record)).status).toBe(0);
+  const hookRec = call(["record", "--space=private", "--input=-", "--request-id=hook-rec-1"], JSON.stringify(record));
+  expect(hookRec.status).toBe(0);
+  const hookRecName = JSON.parse(hookRec.stdout).name;
 
   // Default space is shared only (never leaks private).
   const sharedOnly = call(["hook-agy-session-start"], hookStdin);
@@ -318,6 +320,7 @@ test("hook-agy-session-start returns read-only SessionStart injectSteps and resp
   expect(bothMsg).toContain('<workspace_memory_boot spaces="shared,private">');
   expect(bothMsg).toContain("shared-pref");
   expect(bothMsg).toContain("private-pref");
+  expect(bothMsg).toContain(`| ${hookRecName} |`);
   expect(bothMsg).toContain("Use the CLI");
   expect(bothMsg).not.toContain("private-hidden");
 

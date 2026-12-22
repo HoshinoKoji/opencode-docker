@@ -312,7 +312,7 @@ test("concurrent records rebuild indexes including legacy files and retry withou
   const text = await readFile(index, "utf8");
   expect(text).toStartWith("# Memory index\n\n");
   expect(text.match(/Keep Markdown files/g)).toHaveLength(8);
-  expect(text.trim()).toEndWith("2000-01-01 | old | Existing conclusion | Existing preference");
+  expect(text.trim()).toEndWith("2000-01-01 | 2000-01-01-old.md | Existing conclusion | Existing preference");
   const content = await store.read("serious", { name: records[0].name });
   expect(content.results[0].metadata.summary).toBe(input.conclusion);
   expect(content.results[0].text).toContain(input.details);
@@ -382,12 +382,35 @@ test("indexes derive from metadata after deletion or manual edits; duplicate IDs
   await rm(path.join(root, ".sessions/INDEX.md"));
   const document = decode(await readFile(path.join(root, record.logicalPath), "utf8"));
   await writeFile(path.join(root, record.logicalPath), encode({ ...document.metadata, summary: "New summary" }, document.body));
-  expect((await store.recall("serious")).spaces[0].recent[0]).toContain("New summary");
-  expect((await store.read("serious", { name: "INDEX.md" })).results[0].text).toContain("New summary");
+  expect((await store.recall("serious")).spaces[0].recent[0]).toContain(`| ${record.name} | New summary`);
+  expect((await store.read("serious", { name: "INDEX.md" })).results[0].text).toContain(`| ${record.name} | New summary`);
   await store.locked(() => store.rebuild("shared"));
   expect(await readFile(path.join(root, ".sessions/INDEX.md"), "utf8")).toContain("New summary");
   await writeFile(path.join(root, ".sessions/2000-01-01-conflict.md"), encode(document.metadata, document.body));
   await expect(store.recall("serious")).rejects.toThrow("Duplicate memory ID");
+});
+
+test("casual default both-scope reads skip absent spaces for sessions and sections", async () => {
+  const { store } = await fixture();
+  const sharedMem = (await store.read("serious", { name: "MEMORY.md" })).results[0];
+  await store.update("serious", { content: "# Shared\n## Shared Only\nshared detail\n", expectedRevision: sharedMem.revision });
+  const privateMem = (await store.read("casual", { name: "MEMORY.md", scope: "private" })).results[0];
+  await store.update("casual", { content: "# Private\n## Private Only\nprivate detail\n", expectedRevision: privateMem.revision });
+  const privateRec = await store.record("casual", input, "casual-only");
+
+  const whole = await store.read("casual", { name: privateRec.name });
+  expect(whole.results).toHaveLength(1);
+  expect(whole.results[0].scope).toBe("private");
+  const sec = await store.read("casual", { name: privateRec.name, section: "Details" });
+  expect(sec.results).toHaveLength(1);
+  expect(sec.results[0].scope).toBe("private");
+  const memSec = await store.read("casual", { name: "MEMORY.md", section: "Private Only" });
+  expect(memSec.results).toHaveLength(1);
+  expect(memSec.results[0].scope).toBe("private");
+  expect(memSec.results[0].text).toContain("private detail");
+  await expect(store.read("casual", { name: privateRec.name, section: "No Such Section" })).rejects.toThrow("Section not found");
+  await expect(store.read("casual", { name: "MEMORY.md", section: "No Such Section" })).rejects.toThrow("Section not found");
+  expect((await store.read("casual", { name: "MEMORY.md" })).results).toHaveLength(2);
 });
 
 test("invalid frontmatter aborts migration before changing legacy files", async () => {

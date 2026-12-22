@@ -238,9 +238,18 @@ test("read-only hides writes and denies direct calls and store mutations", async
 test("strict schemas reject invalid calls and memory symlinks cannot cross scope", async () => {
   const root = await fixture();
   const { client } = await connect(root);
+  const { tools } = await client.listTools();
+  for (const toolName of ["memory_read", "memory_update", "memory_delete"]) {
+    const nameProp = tools.find((t) => t.name === toolName).inputSchema.properties.name;
+    expect(nameProp.type).toBe("string");
+    expect(nameProp.anyOf).toBeUndefined();
+    expect(typeof nameProp.pattern).toBe("string");
+    expect(typeof nameProp.description).toBe("string");
+  }
   for (const [name, args] of [
     ["search", { query: "   " }], ["search", { query: "x", limit: 21 }],
     ["read", { name: "MEMORY.md", offset: -1 }], ["read", { name: "../MEMORY.md" }],
+    ["read", { name: "2000-01-01-missing-ext" }], ["read", { name: "slug-only" }],
     ["read", { name: "MEMORY.md", limit: 1.5 }],
     ["record", { ...record, requestId: "" }], ["record", { ...record, requestId: undefined }],
     ["record", { ...record, details: 12 }], ["record", { ...record, share: true }],
@@ -256,6 +265,24 @@ test("strict schemas reject invalid calls and memory symlinks cannot cross scope
   expect(response.isError).toBe(true);
   expect(JSON.stringify(response)).not.toContain("private-marker");
   expect(await readdir(path.join(root, ".sessions"))).toEqual(["MEMORY.md", "casual"]);
+});
+
+test("both-space reads resolve single-space sessions and sections without false misses", async () => {
+  const root = await fixture();
+  const { client } = await connect(root, ["--space=both"]);
+  const saved = await result(client, "record", { ...record, scope: "private" });
+  const recalled = await result(client, "recall");
+  const privateSpace = recalled.spaces.find((s) => s.scope === "private");
+  expect(privateSpace.recent[0]).toContain(`| ${saved.name} |`);
+  const whole = await result(client, "read", { name: saved.name });
+  expect(whole.results).toHaveLength(1);
+  expect(whole.results[0].scope).toBe("private");
+  expect(whole.results[0].text).toContain("中文 discussion");
+  const section = await result(client, "read", { name: saved.name, section: "Details" });
+  expect(section.results).toHaveLength(1);
+  expect(section.results[0].scope).toBe("private");
+  expect(section.results[0].text).toContain("中文 discussion");
+  await denied(client, "read", { name: saved.name, section: "Missing" });
 });
 
 test("launcher validates arguments, explicit root, and keeps help/errors off stdout", async () => {

@@ -203,7 +203,7 @@ export class MemoryStore {
   }
 
   indexLine({ name, metadata }) {
-    return `${metadata.date} | ${name.slice(11, -3)} | ${oneLine(metadata.summary)} | ${oneLine(metadata.preferences)}`;
+    return `${metadata.date} | ${name} | ${oneLine(metadata.summary)} | ${oneLine(metadata.preferences)}`;
   }
 
   async indexText(scope) {
@@ -254,7 +254,10 @@ export class MemoryStore {
       let selected;
       if (section !== undefined) {
         const matches = sections(body).filter(({ title }) => title === section);
-        if (!matches.length) throw new Error(`Section not found: ${section} in ${space}/${name}.`);
+        if (!matches.length) {
+          if (spaces.length === 1) throw new Error(`Section not found: ${section} in ${space}/${name}.`);
+          continue;
+        }
         if (matches.length > 1) throw new Error(`Ambiguous section: ${section} in ${space}/${name}; use whole-file read.`);
         selected = descriptor(matches[0]);
         body = body.slice(matches[0].start, matches[0].end);
@@ -262,6 +265,13 @@ export class MemoryStore {
       results.push({ scope: space, name, metadata: document.metadata, revision: revision(raw), offset,
         ...(selected ? { section: selected, guidance: "Read all selected-section pages before updating with section and the original heading included. For whole-file updates omit section and read all body pages. Revision covers the full file." } : {}),
         ...limitText(body.slice(offset), limit), total: body.length });
+    }
+    if (section !== undefined && !results.length) {
+      throw new Error(`Section not found: ${section} in ${spaces.join("/")}/${name}.`);
+    }
+    if (section === undefined && spaces.length > 1 && name !== "MEMORY.md" && name !== "INDEX.md") {
+      const present = results.filter((entry) => entry.metadata !== null || entry.total > 0);
+      if (present.length) return { results: present };
     }
     return { results };
   }

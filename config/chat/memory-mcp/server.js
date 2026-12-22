@@ -8,12 +8,17 @@ import { RECORD_FILENAME } from "../memory-plugin/format.js";
 
 const text = z.string().min(1).max(100000).refine((value) => !!value.trim(), "Must be non-empty.");
 const scope = z.enum(["shared", "private", "both"]).optional();
-const sessionName = z.string().regex(RECORD_FILENAME);
+const sessionName = z.string().regex(RECORD_FILENAME)
+  .describe("Exact session or topic filename ending in .md (e.g. '2026-01-01-topic.md' or 'topic-slug.md').");
+const readableName = z.string().regex(new RegExp(`^(?:MEMORY|INDEX)\\.md$|${RECORD_FILENAME.source}`))
+  .describe("Exact filename ending in .md: 'MEMORY.md', 'INDEX.md', 'YYYY-MM-DD-<topic>.md', or 'topic-<slug>.md'.");
+const updatableName = z.string().regex(new RegExp(`^MEMORY\\.md$|${RECORD_FILENAME.source}`))
+  .describe("Exact filename ending in .md: 'MEMORY.md' (default), 'YYYY-MM-DD-<topic>.md', or 'topic-<slug>.md'.");
 const expectedRevision = z.string().regex(/^[a-f0-9]{64}$/).describe("Full document revision returned by memory_read.");
 const schemas = {
   recall: z.strictObject({ scope }),
   search: z.strictObject({ scope, query: z.string().min(1).max(500), limit: z.int().min(1).max(20).optional() }),
-  read: z.strictObject({ scope, name: z.union([z.enum(["MEMORY.md", "INDEX.md"]), sessionName]), section: z.string().min(1).describe("Exact heading title without # markers; unsupported for INDEX.md.").optional(), offset: z.int().min(0).optional(), limit: z.int().min(1).max(20000).optional() }),
+  read: z.strictObject({ scope, name: readableName, section: z.string().min(1).describe("Exact heading title without # markers; unsupported for INDEX.md.").optional(), offset: z.int().min(0).optional(), limit: z.int().min(1).max(20000).optional() }),
   record: z.strictObject({
     scope, requestId: z.string().min(1).max(200).refine((value) => !!value.trim()),
     topic: z.string().max(80).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
@@ -22,7 +27,7 @@ const schemas = {
   }),
   topic_upsert: z.strictObject({ scope, slug: text, title: text, summary: text, content: text, expectedRevision: expectedRevision.optional(),
     aliases: z.array(z.string()).optional(), tags: z.array(z.string()).optional() }),
-  update: z.strictObject({ scope, name: z.union([z.literal("MEMORY.md"), sessionName]).optional(), section: z.string().min(1).optional(), content: text.optional(),
+  update: z.strictObject({ scope, name: updatableName.optional(), section: z.string().min(1).optional(), content: text.optional(),
     edits: z.array(z.strictObject({ section: text, content: text })).min(1).optional(), expectedRevision }),
   delete: z.strictObject({ scope, name: sessionName, expectedRevision }),
 };
