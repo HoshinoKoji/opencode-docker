@@ -1,5 +1,6 @@
-export const DEFAULT_AGY_BOOT_LIMIT = 16000;
+export const DEFAULT_AGY_BOOT_LIMIT = 18000;
 const MAX_RECENT_LINE = 260;
+const MAX_SHORT_TERM_CHARS = 2400;
 const SPACE_SEPARATOR = "\n\n---\n\n";
 const MIN_TEXT_CHUNK = 16;
 
@@ -8,19 +9,28 @@ function clipLine(line, max = MAX_RECENT_LINE) {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
-function buildSpaceParts({ scope, memory, recent, topics = [] }) {
+function buildSpaceParts({ scope, memory, recent, topics = [], shortTerm = null }) {
   const body = memory?.text?.trim() ?? "";
+  const shortTermText = shortTerm?.text?.trim() ?? "";
+  const shortTermName = shortTermText ? shortTerm?.name : null;
   const recentLines = (recent ?? []).map((line) => clipLine(line)).filter(Boolean);
   const sectionTitles = (memory?.sections ?? []).map(({ title }) => title).filter(Boolean);
   const topicLines = (topics ?? [])
+    .filter((t) => !shortTermName || t.name !== shortTermName)
     .map((t) => clipLine(`- ${t.name}: ${t.title} — ${t.summary}`))
     .filter(Boolean);
-  if (!body && !recentLines.length && !sectionTitles.length && !topicLines.length) return null;
+  if (!body && !shortTermText && !recentLines.length && !sectionTitles.length && !topicLines.length) return null;
   const bodyBlock = body
     ? body
     : sectionTitles.length
       ? `No summary section found. Available MEMORY.md sections: ${sectionTitles.join(", ")}`
       : "";
+  const clippedShortTerm = shortTermText.length > MAX_SHORT_TERM_CHARS
+    ? `${shortTermText.slice(0, MAX_SHORT_TERM_CHARS - 1).trimEnd()}…`
+    : shortTermText;
+  const shortTermBlock = clippedShortTerm
+    ? `### Short-term buffer (${scope})\n${clippedShortTerm}`
+    : "";
   const topicsBlock = topicLines.length
     ? `### Topic cards (${scope})\n${topicLines.join("\n")}`
     : "";
@@ -29,15 +39,17 @@ function buildSpaceParts({ scope, memory, recent, topics = [] }) {
     scope,
     heading: `## Space: ${scope} (mode: ${memory?.mode ?? "overview"})`,
     bodyBlock,
+    shortTermBlock,
     topicsBlock,
     recentHeader,
     recentLines: recentLines.map((line) => `- ${line}`),
   };
 }
 
-function renderSpace(parts, { body = parts.bodyBlock, topics = parts.topicsBlock, recentLines = parts.recentLines } = {}) {
+function renderSpace(parts, { body = parts.bodyBlock, shortTerm = parts.shortTermBlock, topics = parts.topicsBlock, recentLines = parts.recentLines } = {}) {
   const blocks = [parts.heading];
   if (body) blocks.push(body);
+  if (shortTerm) blocks.push(shortTerm);
   if (topics) blocks.push(topics);
   if (recentLines.length) blocks.push(`${parts.recentHeader}\n${recentLines.join("\n")}`);
   return blocks.join("\n\n");
@@ -130,9 +142,23 @@ export function formatBootMessage(recalled, { limit = DEFAULT_AGY_BOOT_LIMIT } =
   if (remaining < 0) return hardSlice();
 
   const bodyNeeds = entries.map((entry) => (entry.bodyBlock ? 2 + entry.bodyBlock.length : 0));
-  const bodyAllocs = allocateFairly(bodyNeeds, remaining);
-  const bodies = entries.map((entry, i) => fitBody(entry.bodyBlock, bodyAllocs[i]));
-  remaining -= bodies.reduce((sum, text) => sum + (text ? 2 + text.length : 0), 0);
+  const shortTermNeeds = entries.map((entry) => (entry.shortTermBlock ? 2 + entry.shortTermBlock.length : 0));
+  const combinedNeeds = entries.map((_, i) => bodyNeeds[i] + shortTermNeeds[i]);
+  const spaceAllocs = allocateFairly(combinedNeeds, remaining);
+  const shortTerms = [];
+  const bodies = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    // Within each space's budget, reserve up to half (or actual need) for short-term buffer,
+    // leaving the rest for MEMORY.md summary.
+    const stCap = bodyNeeds[i] > 0 ? Math.min(shortTermNeeds[i], Math.floor(spaceAllocs[i] / 2)) : shortTermNeeds[i];
+    const stText = fitBody(entries[i].shortTermBlock, stCap);
+    const stUsed = stText ? 2 + stText.length : 0;
+    const bodyText = fitBody(entries[i].bodyBlock, spaceAllocs[i] - stUsed);
+    const bodyUsed = bodyText ? 2 + bodyText.length : 0;
+    shortTerms.push(stText);
+    bodies.push(bodyText);
+    remaining -= stUsed + bodyUsed;
+  }
 
   const recentNeeds = entries.map((entry) => (entry.recentLines.length
     ? 2 + entry.recentHeader.length + 1 + entry.recentLines.join("\n").length
@@ -141,7 +167,7 @@ export function formatBootMessage(recalled, { limit = DEFAULT_AGY_BOOT_LIMIT } =
   const recents = entries.map((entry, i) => fitRecentLines(entry.recentHeader, entry.recentLines, recentAllocs[i]));
 
   const rendered = entries
-    .map((entry, i) => renderSpace(entry, { body: bodies[i], recentLines: recents[i] }))
+    .map((entry, i) => renderSpace(entry, { body: bodies[i], shortTerm: shortTerms[i], recentLines: recents[i] }))
     .join(SPACE_SEPARATOR);
   const structured = `${header}\n\n${rendered}${suffix}`;
   return structured.length <= limit ? structured : hardSlice();

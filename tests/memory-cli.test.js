@@ -368,6 +368,24 @@ test("hook-agy-session-start returns read-only SessionStart injectSteps and resp
   expect(structuredMsg).toContain("shared-pref");
   expect(structuredMsg).toContain("private-pref");
 
+  // Short-term buffer topic card (topic-short-term.md) is inlined cleanly per space without duplicating in Topic cards.
+  expect(call(["topic-upsert", "--space=private", "--input=-"], JSON.stringify({
+    slug: "short-term",
+    title: "Short-Term Memory Buffer",
+    summary: "Rolling 7-day buffer.",
+    content: "- [12-24] 刚聊完芥末土豆泥做法和短时记忆池子。",
+  })).status).toBe(0);
+  const withShortTermPrivate = call(["hook-agy-session-start", "--space=both"], hookStdin);
+  expect(withShortTermPrivate.status).toBe(0);
+  const withShortTermMsg = JSON.parse(withShortTermPrivate.stdout).injectSteps[0].systemMessage.systemMessage;
+  expect(withShortTermMsg).toContain("### Short-term buffer (private)");
+  expect(withShortTermMsg).toContain("刚聊完芥末土豆泥做法和短时记忆池子");
+  expect(withShortTermMsg).not.toContain("- topic-short-term.md:");
+  // Shared-only boot must still never leak private short-term buffer.
+  const sharedStillIsolated = call(["hook-agy-session-start", "--space=shared"], hookStdin);
+  expect(sharedStillIsolated.status).toBe(0);
+  expect(JSON.parse(sharedStillIsolated.stdout).injectSteps[0].systemMessage.systemMessage).not.toContain("芥末土豆泥");
+
   // Unsupported flags fail with USAGE (exit 2).
   expect(call(["hook-agy-session-start", "--section=Summary"]).status).toBe(2);
 });

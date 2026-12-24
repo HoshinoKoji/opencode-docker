@@ -163,12 +163,23 @@ export class MemoryStore {
       const text = await this.text(await this.source(scope, "MEMORY.md"));
       const document = decode(text);
       const entries = await this.entries(scope);
+      const shortTermEntry = entries.find(e => e.metadata.type === "topic" && e.name === "topic-short-term.md");
+      let shortTerm;
+      if (shortTermEntry) {
+        const shortTermRaw = await this.text(await this.source(scope, shortTermEntry.name));
+        const shortTermBody = decode(shortTermRaw).body.trim();
+        if (shortTermBody) {
+          const { title, summary, updated_at } = shortTermEntry.metadata;
+          shortTerm = { name: shortTermEntry.name, title, summary, updated_at, text: shortTermBody };
+        }
+      }
       spaces.push({
         scope,
         memory: { name: "MEMORY.md", metadata: document.metadata, revision: revision(text), ...overview(document.body) },
         recent: entries.filter(e => e.metadata.type === "session").slice(0, 5).map((entry) => this.indexLine(entry)),
         topics: entries.filter(e => e.metadata.type === "topic").map(({ name, metadata: { title, summary, aliases = [], updated_at } }) =>
           ({ name, title, summary, aliases, updated_at })),
+        ...(shortTerm ? { shortTerm } : {}),
       });
     }
     return { spaces };

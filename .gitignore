@@ -13,6 +13,7 @@ MEMORY.md
 /compose.override.yaml
 /opencode.json
 /opencode.jsonc
+/memory-hippocampus.json
 projects/
 __pycache__/
 .pytest_cache/

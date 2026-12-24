@@ -1,0 +1,115 @@
+"""Focused unit tests for memory-hippocampus.py helper logic."""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import json
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).resolve().parent.parent / "memory-hippocampus.py"
+SPEC = importlib.util.spec_from_file_location("memory_hippocampus", MODULE_PATH)
+assert SPEC and SPEC.loader
+mh = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(mh)
+
+
+def test_parse_h2_sections_ignores_code_fences():
+    md = (
+        "# Title\n\n"
+        "## First Section\n"
+        "line 1\n"
+        "```md\n"
+        "## Not A Real Heading\n"
+        "```\n"
+        "### Nested\n"
+        "subtext\n\n"
+        "## Second Section\n"
+        "body 2\n"
+    )
+    sections = mh.parse_h2_sections(md)
+    assert list(sections.keys()) == ["First Section", "Second Section"]
+    assert "## Not A Real Heading" in sections["First Section"]
+    assert "### Nested" in sections["First Section"]
+    assert sections["Second Section"] == "## Second Section\nbody 2"
+
+
+def test_route_workspace_to_space():
+    assert mh.route_workspace_to_space('["file:///home/bun/workspace"]', ["combandit"]) == "private"
+    assert mh.route_workspace_to_space('["file:///home/bun/combandit"]', ["combandit"]) == "shared"
+    runner_uri = json.dumps([f"file://{mh.DEFAULT_RUNNER_DIR}"])
+    assert mh.route_workspace_to_space(runner_uri, ["combandit"]) == "ignore"
+
+
+def test_prune_and_render_short_term_pool():
+    now = dt.datetime(2026, 12, 24, 12, 0, tzinfo=dt.timezone.utc)
+    items = [
+        {"id": "old", "tag": "stale", "text": "too old", "salience": "low", "hits": 1, "last_seen": "2026-12-10T00:00:00+00:00"},
+        {"id": "pruned", "tag": "done", "text": "already consolidated", "salience": "high", "hits": 3, "last_seen": "2026-12-24T10:00:00+00:00"},
+        {"id": "keep1", "tag": "math", "text": "讨论了测度与复合映射", "salience": "high", "hits": 2, "last_seen": "2026-12-24T11:00:00+00:00"},
+        {"id": "keep2", "tag": "food", "text": "芥末土豆泥做法", "salience": "medium", "hits": 1, "last_seen": "2026-12-23T09:00:00+00:00"},
+    ]
+    kept, removed = mh.prune_pool_items(
+        items, now=now, max_days=7, max_items=10, explicit_prune_ids={"pruned"}
+    )
+    assert [i["id"] for i in kept] == ["keep1", "keep2"]
+    assert {i["id"] for i in removed} == {"old", "pruned"}
+
+    rendered = mh.render_short_term_markdown(kept, space="private")
+    assert "[12-24 ×2] **math**：讨论了测度与复合映射" in rendered
+    assert "[12-23] **food**：芥末土豆泥做法" in rendered
+
+
+def test_read_transcript_delta_extracts_turns_and_do_not_record(tmp_path: Path):
+    conv_id = "conv-test"
+    log_dir = tmp_path / "brain" / conv_id / ".system_generated" / "logs"
+    log_dir.mkdir(parents=True)
+    events = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-24T01:00:00Z", "content": "<USER_REQUEST>\n旧消息\n</USER_REQUEST>"},
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T01:00:05Z", "content": "旧回复"},
+        {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-24T02:00:00Z", "content": "<USER_REQUEST>\n这个不要记录哦\n</USER_REQUEST>"},
+        {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T02:00:05Z", "content": "好的不记录\n```py\nprint(1)\n```"},
+    ]
+    (log_dir / "transcript.jsonl").write_text(
+        "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n",
+        encoding="utf-8",
+    )
+    turns, max_step, dnr = mh.read_transcript_delta(tmp_path, conv_id, after_step=1)
+    assert max_step == 3
+    assert dnr is True
+    assert len(turns) == 2
+    assert turns[0]["text"] == "这个不要记录哦"
+    assert "[代码块省略]" in turns[1]["text"]
+
+
+def test_load_config_precedence_and_validation(tmp_path: Path):
+    # Without config file, returns built-in defaults.
+    cfg_default, path_default = mh.load_config(tmp_path)
+    assert path_default is None
+    assert cfg_default["encode_model"] == mh.DEFAULT_ENCODE_MODEL
+    assert cfg_default["replay_model"] == mh.DEFAULT_REPLAY_MODEL
+
+    # Default <root>/memory-hippocampus.json overrides defaults.
+    repo_cfg = tmp_path / "memory-hippocampus.json"
+    repo_cfg.write_text(
+        json.dumps({"encode_model": "gemini-4-hydrogen-low", "replay_model": "gemini-helium-high", "max_days": 10}),
+        encoding="utf-8",
+    )
+    cfg_loaded, path_loaded = mh.load_config(tmp_path)
+    assert path_loaded == repo_cfg.resolve()
+    assert cfg_loaded["encode_model"] == "gemini-4-hydrogen-low"
+    assert cfg_loaded["replay_model"] == "gemini-helium-high"
+    assert cfg_loaded["max_days"] == 10
+    assert mh.resolve_option("gemini-4-neon-xhigh", cfg_loaded, "replay_model") == "gemini-4-neon-xhigh"
+    assert mh.resolve_option(None, cfg_loaded, "replay_model") == "gemini-helium-high"
+
+    # Unknown keys fail fast.
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text(json.dumps({"bogus_key": 1}), encoding="utf-8")
+    try:
+        mh.load_config(tmp_path, bad_cfg)
+    except SystemExit as exc:
+        assert "unknown config key" in str(exc)
+    else:
+        raise AssertionError("expected SystemExit on unknown config key")
+

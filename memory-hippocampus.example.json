@@ -1,0 +1,14 @@
+{
+  "encode_model": "gemini-4-hydrogen-medium",
+  "replay_model": "gemini-4-neon-high",
+  "shared_workspaces": ["combandit"],
+  "idle_minutes": 10,
+  "encode_lookback_hours": 48,
+  "replay_lookback_days": 2,
+  "max_days": 7,
+  "max_items": 18,
+  "max_conversations": 6,
+  "max_records": 10,
+  "encode_timeout": 120,
+  "replay_timeout": 240
+}
