@@ -113,3 +113,25 @@ def test_load_config_precedence_and_validation(tmp_path: Path):
     else:
         raise AssertionError("expected SystemExit on unknown config key")
 
+
+def test_upsert_short_term_card_create_and_replace(tmp_path: Path):
+    # Wire a thin memory.sh wrapper in tmp_path pointing at the real workspace CLI.
+    cli_js = Path(__file__).resolve().parent.parent / "config/chat/memory-plugin/cli.js"
+    mem_sh = tmp_path / "memory.sh"
+    mem_sh.write_text(f'#!/bin/sh\nset -eu\nexec bun "{cli_js}" "$@"\n', encoding="utf-8")
+    mem_sh.chmod(0o755)
+
+    # First call: card does not exist yet (memory.sh read returns empty placeholder with empty-string sha256).
+    first = mh.upsert_short_term_card(tmp_path, "private", "# Short-Term\n- item 1\n", dry_run=False)
+    assert first.get("revision")
+
+    # Second call: card exists and must supply expectedRevision cleanly.
+    second = mh.upsert_short_term_card(tmp_path, "private", "# Short-Term\n- item 1\n- item 2\n", dry_run=False)
+    assert second.get("revision") and second["revision"] != first["revision"]
+
+    body, rev, meta = mh.read_full_memory_doc(tmp_path, "private", mh.SHORT_TERM_FILENAME)
+    assert rev == second["revision"]
+    assert meta is not None and meta.get("type") == "topic"
+    assert "item 2" in (body or "")
+
+

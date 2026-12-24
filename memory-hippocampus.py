@@ -249,9 +249,12 @@ def read_full_memory_doc(root: Path, space: str, name: str) -> tuple[str | None,
             return None, None, None
         page = results[0]
         text = page.get("text", "")
+        page_meta = page.get("metadata")
+        if offset == 0 and page_meta is None and not text:
+            return None, None, None
         chunks.append(text)
         rev = page.get("revision") or rev
-        meta = page.get("metadata") or meta
+        meta = page_meta or meta
         if not page.get("truncated"):
             break
         if not text:
@@ -527,7 +530,7 @@ def prune_pool_items(
 
 
 def upsert_short_term_card(root: Path, space: str, markdown_body: str, *, dry_run: bool) -> dict[str, Any]:
-    _, existing_rev, _ = read_full_memory_doc(root, space, SHORT_TERM_FILENAME)
+    existing_text, existing_rev, existing_meta = read_full_memory_doc(root, space, SHORT_TERM_FILENAME)
     payload: dict[str, Any] = {
         "slug": SHORT_TERM_SLUG,
         "title": f"短时记忆缓冲池（{space}）",
@@ -536,7 +539,7 @@ def upsert_short_term_card(root: Path, space: str, markdown_body: str, *, dry_ru
         "tags": ["short-term", "hippocampus", "auto"],
         "content": markdown_body,
     }
-    if existing_rev:
+    if existing_rev and (existing_meta is not None or existing_text):
         payload["expectedRevision"] = existing_rev
     if dry_run:
         return {"dryRun": True, "space": space, "hadExisting": bool(existing_rev), "chars": len(markdown_body)}
@@ -607,8 +610,22 @@ def build_encode_prompt(
 """
 
 
+def ensure_non_root_owner_match(root: Path) -> None:
+    """Prevent accidental `docker exec` (as root) from creating root-owned state or SQLite WAL files."""
+    if os.geteuid() != 0:
+        return
+    probe = root / ".memory-db" if (root / ".memory-db").exists() else root
+    st = probe.stat()
+    if st.st_uid != 0:
+        raise SystemExit(
+            f"error: refusing to run as root against uid={st.st_uid} memory root ({root}); "
+            "use `docker exec -u bun ...` (or matching non-root user) to avoid root-owned files."
+        )
+
+
 def cmd_encode(args: argparse.Namespace) -> int:
     root = args.root.expanduser().resolve()
+    ensure_non_root_owner_match(root)
     cfg, _ = load_config(root, args.config)
     model = str(resolve_option(args.model, cfg, "encode_model"))
     shared_workspaces = list(resolve_option(args.shared_workspace, cfg, "shared_workspaces"))
@@ -894,6 +911,7 @@ def run_pre_replay_backup(root: Path, backup_dest: Path, space: str, *, dry_run:
 
 def cmd_replay(args: argparse.Namespace) -> int:
     root = args.root.expanduser().resolve()
+    ensure_non_root_owner_match(root)
     cfg, _ = load_config(root, args.config)
     model = str(resolve_option(args.model, cfg, "replay_model"))
     lookback_days = int(resolve_option(args.lookback_days, cfg, "replay_lookback_days"))
