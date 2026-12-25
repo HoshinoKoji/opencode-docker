@@ -37,6 +37,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SPACES = ("shared", "private")
 SHORT_TERM_SLUG = "short-term"
@@ -44,10 +45,12 @@ SHORT_TERM_FILENAME = f"topic-{SHORT_TERM_SLUG}.md"
 
 DEFAULT_ENCODE_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_REPLAY_MODEL = "gemini-4-neon-high"
+DEFAULT_TIMEZONE = "Asia/Shanghai"
 DEFAULT_CONFIG_FILENAME = "memory-hippocampus.json"
 DEFAULT_CONFIG: dict[str, Any] = {
     "encode_model": DEFAULT_ENCODE_MODEL,
     "replay_model": DEFAULT_REPLAY_MODEL,
+    "timezone": DEFAULT_TIMEZONE,
     "shared_workspaces": ["combandit"],
     "idle_minutes": 10,
     "encode_lookback_hours": 48,
@@ -125,8 +128,85 @@ def utc_now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
-def local_now() -> dt.datetime:
+def local_now(tz: dt.tzinfo | None = None) -> dt.datetime:
+    if tz is not None:
+        return utc_now().astimezone(tz)
     return dt.datetime.now().astimezone()
+
+
+UTC_OFFSET_RE = re.compile(r"^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
+
+
+def resolve_timezone(tz_name: str | None) -> dt.tzinfo:
+    """Resolve an IANA timezone name (e.g. 'Asia/Shanghai'), fixed UTC offset, or 'local'."""
+    if not tz_name or tz_name.strip().lower() in {"local", "system"}:
+        return dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+    raw = tz_name.strip()
+    if raw.upper() in {"UTC", "GMT", "Z"}:
+        return dt.timezone.utc
+    m = UTC_OFFSET_RE.match(raw)
+    if m:
+        sign_str, hours_str, mins_str = m.groups()
+        hours = int(hours_str)
+        mins = int(mins_str or 0)
+        if hours > 23 or mins > 59:
+            raise SystemExit(f"error: invalid UTC offset timezone: {tz_name!r}")
+        delta = dt.timedelta(hours=hours, minutes=mins)
+        if sign_str == "-":
+            delta = -delta
+        return dt.timezone(delta)
+    try:
+        return ZoneInfo(raw)
+    except ZoneInfoNotFoundError as exc:
+        raise SystemExit(f"error: unknown timezone: {tz_name!r}") from exc
+
+
+def format_tz_label(tz: dt.tzinfo, ref: dt.datetime | None = None) -> str:
+    """Format a concise offset label such as 'UTC+8', 'UTC', or 'UTC+5:30'."""
+    sample = (ref or utc_now()).astimezone(tz)
+    offset = sample.utcoffset()
+    if offset is None or offset == dt.timedelta(0):
+        return "UTC"
+    total_minutes = int(offset.total_seconds() // 60)
+    sign = "+" if total_minutes >= 0 else "-"
+    abs_mins = abs(total_minutes)
+    hours, mins = divmod(abs_mins, 60)
+    if mins == 0:
+        return f"UTC{sign}{hours}"
+    return f"UTC{sign}{hours}:{mins:02d}"
+
+
+def format_item_timestamp(iso_str: str | None, tz: dt.tzinfo, *, include_year: bool = False) -> str:
+    parsed = parse_iso(iso_str)
+    if parsed is None:
+        raw = str(iso_str or "").strip()
+        return raw[:16] if raw else "recent"
+    local_dt = parsed.astimezone(tz)
+    return local_dt.strftime("%Y-%m-%d %H:%M" if include_year else "%m-%d %H:%M")
+
+
+def item_local_date(iso_str: str | None, tz: dt.tzinfo) -> str:
+    parsed = parse_iso(iso_str)
+    if parsed is None:
+        return str(iso_str or "")[:10]
+    return parsed.astimezone(tz).strftime("%Y-%m-%d")
+
+
+def item_sort_epoch(iso_str: str | None) -> float:
+    parsed = parse_iso(iso_str)
+    return parsed.timestamp() if parsed is not None else float("-inf")
+
+
+def resolve_event_timestamps(
+    turns: list[dict[str, Any]],
+    fallback_dt: dt.datetime,
+) -> tuple[dt.datetime, dt.datetime]:
+    """Extract (first_event_dt, last_event_dt) in UTC from transcript turns, with fallback."""
+    parsed_times = [parsed.astimezone(dt.timezone.utc) for t in turns if (parsed := parse_iso(t.get("time"))) is not None]
+    if parsed_times:
+        return min(parsed_times), max(parsed_times)
+    fb_utc = fallback_dt.astimezone(dt.timezone.utc)
+    return fb_utc, fb_utc
 
 
 def parse_iso(ts: str | None) -> dt.datetime | None:
@@ -459,30 +539,37 @@ def read_transcript_delta(
     return kept, max_step, do_not_record
 
 
-def render_short_term_markdown(items: list[dict[str, Any]], *, space: str, max_chars: int = 2200) -> str:
+def render_short_term_markdown(
+    items: list[dict[str, Any]],
+    *,
+    space: str,
+    max_chars: int = 2200,
+    tz: dt.tzinfo | None = None,
+) -> str:
     """Render rolling short-term pool items as concise, readable Markdown."""
+    display_tz = tz if tz is not None else resolve_timezone(DEFAULT_TIMEZONE)
     if not items:
         return f"# Short-Term Memory Buffer ({space})\n\n（当前无活跃短时记忆条目）\n"
     ordered = sorted(
         items,
-        key=lambda x: (x.get("last_seen", ""), int(x.get("hits", 1)), x.get("id", "")),
+        key=lambda x: (item_sort_epoch(x.get("last_seen")), int(x.get("hits", 1)), x.get("id", "")),
         reverse=True,
     )
+    tz_label = format_tz_label(display_tz)
     lines = [
         f"# Short-Term Memory Buffer ({space})",
         "",
-        "近期 7 天滚动工作记忆缓冲（供跨会话自然衔接，随时间自动淘汰或经夜间 Replay 合并进长期记忆）：",
+        f"近期 7 天滚动工作记忆缓冲（{tz_label}，供跨会话自然衔接，随时间自动淘汰或经夜间 Replay 合并进长期记忆）：",
         "",
     ]
     total = sum(len(line) + 1 for line in lines)
     for item in ordered:
-        last_seen = str(item.get("last_seen", ""))[:10]
-        mmdd = last_seen[5:] if len(last_seen) == 10 else last_seen or "recent"
+        ts_label = format_item_timestamp(item.get("last_seen"), display_tz)
         hits = int(item.get("hits", 1))
         hit_badge = f" ×{hits}" if hits > 1 else ""
         tag = str(item.get("tag", "note")).strip()
         text = " ".join(str(item.get("text", "")).split())
-        entry_line = f"- [{mmdd}{hit_badge}] **{tag}**：{text}"
+        entry_line = f"- [{ts_label}{hit_badge}] **{tag}**：{text}"
         if total + len(entry_line) + 1 > max_chars:
             break
         lines.append(entry_line)
@@ -517,7 +604,7 @@ def prune_pool_items(
     salience_rank = {"high": 3, "medium": 2, "low": 1}
     kept.sort(
         key=lambda x: (
-            x.get("last_seen", ""),
+            item_sort_epoch(x.get("last_seen")),
             salience_rank.get(str(x.get("salience", "medium")), 2),
             int(x.get("hits", 1)),
         ),
@@ -583,10 +670,14 @@ def build_encode_prompt(
     conv_title: str,
     conv_id: str,
     turns: list[dict[str, Any]],
+    *,
+    tz: dt.tzinfo | None = None,
 ) -> str:
+    display_tz = tz if tz is not None else resolve_timezone(DEFAULT_TIMEZONE)
     existing_lines = (
         "\n".join(
-            f"- id={it['id']} | last_seen={it['last_seen'][:10]} | hits={it.get('hits', 1)} | tag={it['tag']} | {it['text']}"
+            f"- id={it['id']} | last_seen={format_item_timestamp(it.get('last_seen'), display_tz, include_year=True)} | "
+            f"hits={it.get('hits', 1)} | tag={it['tag']} | {it['text']}"
             for it in existing_items
         )
         or "（空）"
@@ -628,6 +719,8 @@ def cmd_encode(args: argparse.Namespace) -> int:
     ensure_non_root_owner_match(root)
     cfg, _ = load_config(root, args.config)
     model = str(resolve_option(args.model, cfg, "encode_model"))
+    tz_name = str(resolve_option(args.timezone, cfg, "timezone"))
+    display_tz = resolve_timezone(tz_name)
     shared_workspaces = list(resolve_option(args.shared_workspace, cfg, "shared_workspaces"))
     idle_minutes = int(resolve_option(args.idle_minutes, cfg, "idle_minutes"))
     lookback_hours = int(resolve_option(args.lookback_hours, cfg, "encode_lookback_hours"))
@@ -675,7 +768,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
         finally:
             conn.close()
 
-        candidates: list[tuple[str, str, str, int, list[dict[str, Any]]]] = []
+        candidates: list[tuple[str, str, str, int, list[dict[str, Any]], dt.datetime]] = []
         for conv_id, title, workspace_uris, agent_name, last_mod_raw, _step_count in rows:
             if (agent_name or "").lower() == "temp":
                 continue
@@ -699,13 +792,13 @@ def cmd_encode(args: argparse.Namespace) -> int:
                 if not args.dry_run:
                     watermarks[conv_id] = max_step
                 continue
-            candidates.append((target_space, conv_id, title or conv_id[:8], max_step, turns))
+            candidates.append((target_space, conv_id, title or conv_id[:8], max_step, turns, last_mod))
 
         if max_conversations > 0:
             candidates = candidates[:max_conversations]
 
         if not candidates:
-            print(f"[{local_now().strftime('%Y-%m-%d %H:%M:%S')}] encode: no idle conversation deltas to process.")
+            print(f"[{local_now(display_tz).strftime('%Y-%m-%d %H:%M:%S')}] encode: no idle conversation deltas to process.")
             if not args.dry_run:
                 state["last_encode_at"] = now.isoformat(timespec="seconds")
                 write_json_atomic(state_dir / "state.json", state)
@@ -714,12 +807,15 @@ def cmd_encode(args: argparse.Namespace) -> int:
         pools: dict[str, list[dict[str, Any]]] = {sp: load_pool(state_dir, sp) for sp in selected_spaces}
         dirty_spaces: set[str] = set()
 
-        for target_space, conv_id, title, max_step, turns in candidates:
+        for target_space, conv_id, title, max_step, turns, last_mod in candidates:
             existing = pools[target_space]
-            prompt = build_encode_prompt(target_space, existing, title, conv_id, turns)
+            prompt = build_encode_prompt(target_space, existing, title, conv_id, turns, tz=display_tz)
+            first_event_dt, last_event_dt = resolve_event_timestamps(turns, last_mod or now)
+            first_event_iso = first_event_dt.isoformat(timespec="seconds")
+            last_event_iso = last_event_dt.isoformat(timespec="seconds")
             print(
                 f"[encode] space={target_space} conv={conv_id[:8]} ({title}) "
-                f"turns={len(turns)} model={model}"
+                f"turns={len(turns)} event={format_item_timestamp(last_event_iso, display_tz, include_year=True)} model={model}"
             )
             result, _ = call_agy_json(
                 prompt,
@@ -731,7 +827,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
             print(f"  -> {len(actions)} action(s): {json.dumps(actions, ensure_ascii=False)}")
 
             by_id = {str(it["id"]): it for it in existing}
-            now_iso = now.isoformat(timespec="seconds")
+            event_day = item_local_date(last_event_iso, display_tz)
             for act in actions[:5]:
                 op = act.get("op")
                 tag = str(act.get("tag", "note")).strip()[:24] or "note"
@@ -741,24 +837,25 @@ def cmd_encode(args: argparse.Namespace) -> int:
                     continue
                 if op == "touch" and act.get("id") in by_id:
                     target = by_id[str(act["id"])]
-                    prev_day = str(target.get("last_seen", ""))[:10]
-                    today = now_iso[:10]
+                    prev_day = item_local_date(target.get("last_seen"), display_tz)
+                    prev_dt = parse_iso(target.get("last_seen"))
                     target["tag"] = tag
                     target["text"] = text
                     target["salience"] = salience
-                    target["last_seen"] = now_iso
-                    target["hits"] = int(target.get("hits", 1)) + (1 if prev_day != today else 0)
+                    if prev_dt is None or last_event_dt >= prev_dt:
+                        target["last_seen"] = last_event_iso
+                    target["hits"] = int(target.get("hits", 1)) + (1 if prev_day != event_day else 0)
                     dirty_spaces.add(target_space)
                 else:
-                    new_id = f"st-{now.strftime('%m%d')}-{os.urandom(3).hex()}"
+                    new_id = f"st-{last_event_dt.astimezone(display_tz).strftime('%m%d')}-{os.urandom(3).hex()}"
                     item = {
                         "id": new_id,
                         "tag": tag,
                         "text": text,
                         "salience": salience,
                         "hits": 1,
-                        "first_seen": now_iso,
-                        "last_seen": now_iso,
+                        "first_seen": first_event_iso,
+                        "last_seen": last_event_iso,
                         "source_conv": conv_id[:8],
                     }
                     existing.append(item)
@@ -778,7 +875,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
             if removed:
                 dirty_spaces.add(sp)
             if sp in dirty_spaces:
-                md = render_short_term_markdown(kept, space=sp)
+                md = render_short_term_markdown(kept, space=sp, tz=display_tz)
                 if args.dry_run:
                     print(f"\n[dry-run] rendered {sp}/{SHORT_TERM_FILENAME}:\n{md}")
                 else:
@@ -837,12 +934,16 @@ def build_replay_prompt(
     memory_sections: dict[str, str],
     pool_items: list[dict[str, Any]],
     session_records: list[dict[str, Any]],
+    *,
+    tz: dt.tzinfo | None = None,
 ) -> str:
+    display_tz = tz if tz is not None else resolve_timezone(DEFAULT_TIMEZONE)
     section_names = list(memory_sections.keys())
     sections_dump = "\n\n---\n\n".join(memory_sections.values())
     pool_dump = (
         "\n".join(
-            f"- id={it['id']} | first={it['first_seen'][:10]} | last={it['last_seen'][:10]} | "
+            f"- id={it['id']} | first={format_item_timestamp(it.get('first_seen'), display_tz, include_year=True)} | "
+            f"last={format_item_timestamp(it.get('last_seen'), display_tz, include_year=True)} | "
             f"hits={it.get('hits', 1)} | salience={it.get('salience', 'medium')} | tag={it['tag']} | {it['text']}"
             for it in pool_items
         )
@@ -914,6 +1015,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
     ensure_non_root_owner_match(root)
     cfg, _ = load_config(root, args.config)
     model = str(resolve_option(args.model, cfg, "replay_model"))
+    tz_name = str(resolve_option(args.timezone, cfg, "timezone"))
+    display_tz = resolve_timezone(tz_name)
     lookback_days = int(resolve_option(args.lookback_days, cfg, "replay_lookback_days"))
     max_records = int(resolve_option(args.max_records, cfg, "max_records"))
     max_days = int(resolve_option(args.max_days, cfg, "max_days"))
@@ -967,7 +1070,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 f"[replay] space={sp} pool_items={len(pool_items)} "
                 f"new_sessions={len(recent_records)} model={model}"
             )
-            prompt = build_replay_prompt(sp, memory_sections, pool_items, recent_records)
+            prompt = build_replay_prompt(sp, memory_sections, pool_items, recent_records, tz=display_tz)
             result, _ = call_agy_json(
                 prompt,
                 model=model,
@@ -1035,7 +1138,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
             )
             if removed or (pool_items and not kept):
                 save_pool(state_dir, sp, kept)
-                md = render_short_term_markdown(kept, space=sp)
+                md = render_short_term_markdown(kept, space=sp, tz=display_tz)
                 upsert_short_term_card(root, sp, md, dry_run=False)
                 print(f"  [pruned] {sp} short-term pool: {len(pool_items)} -> {len(kept)}")
 
@@ -1049,9 +1152,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
             state["last_replay_at"][sp] = now.isoformat(timespec="seconds")
             write_json_atomic(state_dir / "state.json", state)
 
-            log_path = logs_dir / f"{local_now().strftime('%Y-%m-%d_%H%M%S')}_{sp}.md"
+            log_now = local_now(display_tz)
+            log_path = logs_dir / f"{log_now.strftime('%Y-%m-%d_%H%M%S')}_{sp}.md"
             log_body = [
-                f"# Sleep Replay Log ({sp}) — {local_now().isoformat(timespec='seconds')}",
+                f"# Sleep Replay Log ({sp}) — {log_now.isoformat(timespec='seconds')}",
                 "",
                 f"- Model: `{model}`",
                 f"- Input pool items: {len(pool_items)} (pruned: {len(removed)})",
@@ -1074,11 +1178,14 @@ def cmd_replay(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     root = args.root.expanduser().resolve()
     cfg, cfg_path = load_config(root, args.config)
+    tz_name = str(resolve_option(args.timezone, cfg, "timezone"))
+    display_tz = resolve_timezone(tz_name)
     state_dir = args.state_dir.expanduser().resolve()
     state = load_state(state_dir)
     print(f"Config file:    {cfg_path or '(built-in defaults)'}")
     print(f"Encode model:   {cfg['encode_model']}")
     print(f"Replay model:   {cfg['replay_model']}")
+    print(f"Timezone:       {tz_name} ({format_tz_label(display_tz)})")
     print(f"Shared routes:  {', '.join(cfg['shared_workspaces']) or '(none)'}")
     print(f"State dir:      {state_dir}")
     print(f"Last encode:    {state.get('last_encode_at') or 'never'}")
@@ -1119,6 +1226,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Workspace URI substring routed to shared space (repeatable; overrides config).",
     )
     p_enc.add_argument("--model", default=None)
+    p_enc.add_argument("--timezone", default=None, help="Display/day-boundary timezone (IANA name or UTC+N; overrides config).")
     p_enc.add_argument("--idle-minutes", type=int, default=None)
     p_enc.add_argument("--lookback-hours", type=int, default=None)
     p_enc.add_argument("--max-conversations", type=int, default=None)
@@ -1135,6 +1243,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--backup-dest", type=Path, default=None, help="If set, run backup-memory.py to this directory before replay.")
     p_rep.add_argument("--space", choices=("shared", "private", "both"), default="both")
     p_rep.add_argument("--model", default=None)
+    p_rep.add_argument("--timezone", default=None, help="Display/day-boundary timezone (IANA name or UTC+N; overrides config).")
     p_rep.add_argument("--lookback-days", type=int, default=None)
     p_rep.add_argument("--max-records", type=int, default=None)
     p_rep.add_argument("--max-days", type=int, default=None)
@@ -1145,6 +1254,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Show hippocampus buffer and replay status.")
     p_st.add_argument("--root", type=Path, default=Path("/home/bun/workspace"))
     p_st.add_argument("--config", type=Path, default=None)
+    p_st.add_argument("--timezone", default=None, help="Display timezone (overrides config).")
     p_st.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     return parser
 

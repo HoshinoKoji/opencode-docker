@@ -1,6 +1,7 @@
 {
   "encode_model": "gemini-4-hydrogen-medium",
   "replay_model": "gemini-4-neon-high",
+  "timezone": "Asia/Shanghai",
   "shared_workspaces": ["combandit"],
   "idle_minutes": 10,
   "encode_lookback_hours": 48,

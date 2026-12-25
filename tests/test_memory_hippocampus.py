@@ -55,9 +55,48 @@ def test_prune_and_render_short_term_pool():
     assert [i["id"] for i in kept] == ["keep1", "keep2"]
     assert {i["id"] for i in removed} == {"old", "pruned"}
 
-    rendered = mh.render_short_term_markdown(kept, space="private")
-    assert "[12-24 ×2] **math**：讨论了测度与复合映射" in rendered
-    assert "[12-23] **food**：芥末土豆泥做法" in rendered
+    rendered = mh.render_short_term_markdown(kept, space="private", tz=mh.resolve_timezone("Asia/Shanghai"))
+    assert "UTC+8" in rendered
+    assert "[12-24 19:00 ×2] **math**：讨论了测度与复合映射" in rendered
+    assert "[12-23 17:00] **food**：芥末土豆泥做法" in rendered
+
+    rendered_utc = mh.render_short_term_markdown(kept, space="private", tz=dt.timezone.utc)
+    assert "[12-24 11:00 ×2] **math**：讨论了测度与复合映射" in rendered_utc
+    assert "[12-23 09:00] **food**：芥末土豆泥做法" in rendered_utc
+
+
+def test_timezone_resolution_midnight_rollover_and_event_timestamps():
+    sh = mh.resolve_timezone("Asia/Shanghai")
+    assert mh.format_tz_label(sh) == "UTC+8"
+    assert mh.format_tz_label(mh.resolve_timezone("UTC+05:30")) == "UTC+5:30"
+    assert mh.format_tz_label(mh.resolve_timezone("UTC")) == "UTC"
+
+    # 2026-12-24T17:14:33Z is 2026-12-25 01:14 in Asia/Shanghai.
+    ts = "2026-12-24T17:14:33+00:00"
+    assert mh.format_item_timestamp(ts, sh) == "12-25 01:14"
+    assert mh.item_local_date(ts, sh) == "2026-12-25"
+    assert mh.item_local_date(ts, dt.timezone.utc) == "2026-12-24"
+
+    # Extract actual event bounds from transcript turns, falling back when empty.
+    fallback = dt.datetime(2026, 12, 24, 14, 0, tzinfo=dt.timezone.utc)
+    turns = [
+        {"role": "user", "time": "2026-12-23T06:50:00Z", "text": "hi"},
+        {"role": "assistant", "time": "2026-12-23T07:06:15Z", "text": "hello"},
+    ]
+    first_dt, last_dt = mh.resolve_event_timestamps(turns, fallback)
+    assert first_dt == dt.datetime(2026, 12, 23, 6, 50, tzinfo=dt.timezone.utc)
+    assert last_dt == dt.datetime(2026, 12, 23, 7, 6, 15, tzinfo=dt.timezone.utc)
+
+    fb_first, fb_last = mh.resolve_event_timestamps([], fallback)
+    assert fb_first == fallback and fb_last == fallback
+
+    # Sorting uses real epoch timestamps even across mixed ISO timezone offsets.
+    mixed = [
+        {"id": "earlier", "tag": "a", "text": "earlier", "hits": 1, "last_seen": "2026-12-24T23:00:00+08:00"},
+        {"id": "later", "tag": "b", "text": "later", "hits": 1, "last_seen": "2026-12-24T16:00:00+00:00"},
+    ]
+    md = mh.render_short_term_markdown(mixed, space="private", tz=sh)
+    assert md.index("**b**") < md.index("**a**")
 
 
 def test_read_transcript_delta_extracts_turns_and_do_not_record(tmp_path: Path):
