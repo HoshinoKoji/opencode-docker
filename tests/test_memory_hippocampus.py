@@ -174,3 +174,111 @@ def test_upsert_short_term_card_create_and_replace(tmp_path: Path):
     assert "item 2" in (body or "")
 
 
+def test_parse_agy_stream_output_and_stdin_transport(monkeypatch):
+    ndjson = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "conv-123", "init": {"model": "m"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_index": 1}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-123",
+                        "status": "SUCCESS",
+                        "response": "extra prose\n{\"actions\": []}\n",
+                        "structured_output": {"actions": [], "note": "ok"},
+                    },
+                }
+            ),
+        ]
+    )
+    res, cid = mh.parse_agy_stream_output(ndjson)
+    assert cid == "conv-123"
+    assert res is not None and res["structured_output"] == {"actions": [], "note": "ok"}
+
+    calls: list[tuple[list[str], str | None]] = []
+
+    class DummyProc:
+        def __init__(self, returncode: int, stdout: str, stderr: str = ""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("input")))
+        if cmd[:3] == ["agy", "conversations", "clean"]:
+            return DummyProc(0, "")
+        return DummyProc(0, ndjson)
+
+    monkeypatch.setattr(mh.subprocess, "run", fake_run)
+    huge_prompt = "x" * 200_000
+    payload, returned_cid = mh.call_agy_json(
+        huge_prompt,
+        model="gemini-4-neon-high",
+        schema=mh.REPLAY_SCHEMA,
+        timeout_seconds=60,
+    )
+    assert payload == {"actions": [], "note": "ok"}
+    assert returned_cid == "conv-123"
+    assert len(calls) == 2
+    main_cmd, stdin_data = calls[0]
+    # Prompt must travel via stream-json stdin, never in argv.
+    assert huge_prompt not in main_cmd
+    assert "--input-format" in main_cmd and "stream-json" in main_cmd
+    assert stdin_data is not None
+    decoded = json.loads(stdin_data)
+    assert decoded == {"event": "user", "message": {"role": "user", "content": huge_prompt}}
+    assert calls[1][0] == ["agy", "conversations", "clean", "--yes", "conv-123"]
+
+
+def test_replay_isolates_space_failures(tmp_path: Path, monkeypatch):
+    state_dir = tmp_path / "state"
+    (state_dir / "replay-logs").mkdir(parents=True)
+    mh.save_pool(
+        state_dir,
+        "shared",
+        [{"id": "s1", "tag": "t", "text": "shared item", "salience": "low", "hits": 1, "last_seen": "2026-12-24T10:00:00+00:00"}],
+    )
+    mh.save_pool(
+        state_dir,
+        "private",
+        [{"id": "p1", "tag": "t", "text": "private item", "salience": "low", "hits": 1, "last_seen": "2026-12-24T10:00:00+00:00"}],
+    )
+
+    monkeypatch.setattr(mh, "ensure_non_root_owner_match", lambda root: None)
+    monkeypatch.setattr(mh, "collect_recent_session_records", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        mh,
+        "read_full_memory_doc",
+        lambda root, sp, name: ("# Mem\n\n## Sec\nbody\n", "rev-1", {"type": "long_term"}),
+    )
+
+    seen_spaces: list[str] = []
+
+    def fake_call_agy(prompt, **kwargs):
+        if "space=shared" in prompt:
+            seen_spaces.append("shared")
+            raise RuntimeError("boom shared")
+        seen_spaces.append("private")
+        return {"memory_edits": [], "prune_ids": [], "dream_summary": "private ok"}, "cid-p"
+
+    monkeypatch.setattr(mh, "call_agy_json", fake_call_agy)
+    rc = mh.main(
+        [
+            "replay",
+            "--root",
+            str(tmp_path),
+            "--state-dir",
+            str(state_dir),
+            "--space",
+            "both",
+        ]
+    )
+    assert rc == 1
+    assert seen_spaces == ["shared", "private"]
+    logs = sorted(p.name for p in (state_dir / "replay-logs").glob("*.md"))
+    assert any(name.endswith("_shared_ERROR.md") for name in logs)
+    assert any(name.endswith("_private.md") for name in logs)
+
+
+

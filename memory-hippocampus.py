@@ -60,7 +60,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_conversations": 6,
     "max_records": 10,
     "encode_timeout": 120,
-    "replay_timeout": 240,
+    "replay_timeout": 600,
 }
 DEFAULT_AGY_DIR = Path.home() / ".gemini" / "antigravity-cli"
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "memory-hippocampus"
@@ -385,6 +385,34 @@ def extract_json_payload(raw_response: str) -> dict[str, Any]:
         raise
 
 
+def parse_agy_stream_output(raw_stdout: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse NDJSON output from `agy --input-format stream-json --output-format stream-json`.
+
+    Returns (result_payload, conversation_id). Also tolerates single-object `--output-format json`.
+    """
+    conv_id: str | None = None
+    result_obj: dict[str, Any] | None = None
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if isinstance(obj.get("conversation_id"), str) and obj["conversation_id"]:
+            conv_id = obj["conversation_id"]
+        if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            result_obj = obj["result"]
+            if isinstance(result_obj.get("conversation_id"), str) and result_obj["conversation_id"]:
+                conv_id = result_obj["conversation_id"]
+        elif "status" in obj and ("response" in obj or "structured_output" in obj):
+            result_obj = obj
+    return result_obj, conv_id
+
+
 def call_agy_json(
     prompt: str,
     *,
@@ -393,41 +421,65 @@ def call_agy_json(
     timeout_seconds: int = 180,
     cleanup: bool = True,
 ) -> tuple[dict[str, Any], str | None]:
-    """Run headless `agy -p` in an isolated empty cwd and clean up its temp conversation."""
+    """Run headless `agy` via stream-json stdin in an isolated empty cwd and clean up its temp conversation."""
     DEFAULT_RUNNER_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     cmd = [
         "agy",
-        "-p",
-        prompt,
+        "--print",
+        "",
         "--model",
         model,
+        "--input-format",
+        "stream-json",
         "--output-format",
-        "json",
+        "stream-json",
         "--json-schema",
         json.dumps(schema, ensure_ascii=False),
         "--disable-slash-commands",
         "--print-timeout",
         f"{timeout_seconds}s",
     ]
+    stream_input = (
+        json.dumps(
+            {"event": "user", "message": {"role": "user", "content": prompt}},
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
     conv_id: str | None = None
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(DEFAULT_RUNNER_DIR),
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds + 30,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"agy -p failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()[:400]}"
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=stream_input,
+                cwd=str(DEFAULT_RUNNER_DIR),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds + 30,
+                check=False,
             )
-        outer = json.loads(proc.stdout)
-        conv_id = outer.get("conversation_id")
-        if outer.get("status") != "SUCCESS":
-            raise RuntimeError(f"agy -p returned non-SUCCESS status: {outer.get('status')}")
-        response_text = outer.get("response", "")
+        except subprocess.TimeoutExpired as exc:
+            partial_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            _, conv_id = parse_agy_stream_output(partial_out)
+            raise RuntimeError(f"agy stream-json timed out after {timeout_seconds + 30}s") from exc
+
+        result_obj, conv_id = parse_agy_stream_output(proc.stdout)
+        if proc.returncode != 0:
+            err_detail = (
+                (result_obj or {}).get("error")
+                or proc.stderr.strip()
+                or proc.stdout.strip()[:400]
+            )
+            raise RuntimeError(f"agy stream-json failed (exit {proc.returncode}): {err_detail}")
+        if result_obj is None:
+            raise RuntimeError(f"agy stream-json produced no result event: {proc.stdout.strip()[:400]}")
+        if result_obj.get("status") != "SUCCESS":
+            err_detail = result_obj.get("error") or result_obj.get("status")
+            raise RuntimeError(f"agy stream-json returned non-SUCCESS status ({result_obj.get('status')}): {err_detail}")
+        structured = result_obj.get("structured_output")
+        if isinstance(structured, dict):
+            return structured, conv_id
+        response_text = str(result_obj.get("response", ""))
         return extract_json_payload(response_text), conv_id
     finally:
         if cleanup and conv_id:
@@ -1041,138 +1093,157 @@ def cmd_replay(args: argparse.Namespace) -> int:
             run_pre_replay_backup(root, args.backup_dest.expanduser().resolve(), args.space, dry_run=args.dry_run)
 
         state = load_state(state_dir)
+        failures: list[tuple[str, str]] = []
 
         for sp in selected_spaces:
-            pool_items = load_pool(state_dir, sp)
-            replayed_map: dict[str, str] = state["replayed_sessions"][sp]
-            recent_records = collect_recent_session_records(
-                root,
-                sp,
-                replayed_map,
-                lookback_days=lookback_days,
-                max_records=max_records,
-            )
-            _, aged_out = prune_pool_items(pool_items, now=now, max_days=max_days, max_items=max_items)
-            if not pool_items and not recent_records and not aged_out:
-                print(f"[replay] space={sp}: nothing new to consolidate.")
-                continue
-
-            memory_text, memory_rev, _ = read_full_memory_doc(root, sp, "MEMORY.md")
-            if not memory_text or not memory_rev:
-                print(f"[replay] space={sp}: MEMORY.md absent, skipping.")
-                continue
-            memory_sections = parse_h2_sections(memory_text)
-            if not memory_sections:
-                print(f"[replay] space={sp}: no level-2 sections in MEMORY.md, skipping.")
-                continue
-
-            print(
-                f"[replay] space={sp} pool_items={len(pool_items)} "
-                f"new_sessions={len(recent_records)} model={model}"
-            )
-            prompt = build_replay_prompt(sp, memory_sections, pool_items, recent_records, tz=display_tz)
-            result, _ = call_agy_json(
-                prompt,
-                model=model,
-                schema=REPLAY_SCHEMA,
-                timeout_seconds=timeout,
-            )
-            raw_edits = result.get("memory_edits", [])
-            prune_ids = set(str(x) for x in result.get("prune_ids", []))
-            dream_summary = str(result.get("dream_summary", "")).strip()
-
-            valid_edits: list[dict[str, str]] = []
-            diffs: list[str] = []
-            for edit in raw_edits:
-                sec = str(edit.get("section", "")).strip()
-                content = str(edit.get("content", "")).strip()
-                reason = str(edit.get("reason", "")).strip()
-                if sec not in memory_sections:
-                    print(f"  [warn] ignoring unknown section from model: {sec!r}", file=sys.stderr)
-                    continue
-                if not content.startswith(f"## {sec}"):
-                    print(f"  [warn] ignoring edit whose content does not start with '## {sec}'", file=sys.stderr)
-                    continue
-                old_text = memory_sections[sec]
-                if old_text.strip() == content.strip():
-                    continue
-                # Safety guard against accidental truncation (>35% shrinkage of a large section).
-                if len(old_text) > 600 and len(content) < int(len(old_text) * 0.65):
-                    print(
-                        f"  [warn] safety guard blocked drastic shrinkage on section {sec!r} "
-                        f"({len(old_text)} -> {len(content)} chars)",
-                        file=sys.stderr,
-                    )
-                    continue
-                valid_edits.append({"section": sec, "content": content})
-                diff_lines = difflib.unified_diff(
-                    old_text.splitlines(),
-                    content.splitlines(),
-                    fromfile=f"{sp}/MEMORY.md::{sec} (before)",
-                    tofile=f"{sp}/MEMORY.md::{sec} (after)",
-                    lineterm="",
-                )
-                diffs.append(f"### Section: {sec}\nReason: {reason}\n\n```diff\n" + "\n".join(diff_lines) + "\n```")
-
-            print(f"  -> edits={len(valid_edits)}, prune_ids={len(prune_ids)}, summary={dream_summary}")
-
-            if args.dry_run:
-                for d in diffs:
-                    print(d)
-                continue
-
-            if valid_edits:
-                update_res = run_memory_cli(
+            try:
+                pool_items = load_pool(state_dir, sp)
+                replayed_map: dict[str, str] = state["replayed_sessions"][sp]
+                recent_records = collect_recent_session_records(
                     root,
-                    ["update", "--space", sp, "--input=-"],
-                    input_obj={"name": "MEMORY.md", "expectedRevision": memory_rev, "edits": valid_edits},
+                    sp,
+                    replayed_map,
+                    lookback_days=lookback_days,
+                    max_records=max_records,
                 )
-                print(f"  [updated] {sp}/MEMORY.md -> rev={str(update_res.get('revision', ''))[:12]}")
+                _, aged_out = prune_pool_items(pool_items, now=now, max_days=max_days, max_items=max_items)
+                if not pool_items and not recent_records and not aged_out:
+                    print(f"[replay] space={sp}: nothing new to consolidate.")
+                    continue
 
-            kept, removed = prune_pool_items(
-                pool_items,
-                now=now,
-                max_days=max_days,
-                max_items=max_items,
-                explicit_prune_ids=prune_ids,
-            )
-            if removed or (pool_items and not kept):
-                save_pool(state_dir, sp, kept)
-                md = render_short_term_markdown(kept, space=sp, tz=display_tz)
-                upsert_short_term_card(root, sp, md, dry_run=False)
-                print(f"  [pruned] {sp} short-term pool: {len(pool_items)} -> {len(kept)}")
+                memory_text, memory_rev, _ = read_full_memory_doc(root, sp, "MEMORY.md")
+                if not memory_text or not memory_rev:
+                    print(f"[replay] space={sp}: MEMORY.md absent, skipping.")
+                    continue
+                memory_sections = parse_h2_sections(memory_text)
+                if not memory_sections:
+                    print(f"[replay] space={sp}: no level-2 sections in MEMORY.md, skipping.")
+                    continue
 
-            for r in recent_records:
-                replayed_map[r["name"]] = r["revision"]
-            # Trim old watermark map to keep state.json compact.
-            if len(replayed_map) > 300:
-                for old_key in sorted(replayed_map.keys())[:-200]:
-                    del replayed_map[old_key]
+                print(
+                    f"[replay] space={sp} pool_items={len(pool_items)} "
+                    f"new_sessions={len(recent_records)} model={model}"
+                )
+                prompt = build_replay_prompt(sp, memory_sections, pool_items, recent_records, tz=display_tz)
+                result, _ = call_agy_json(
+                    prompt,
+                    model=model,
+                    schema=REPLAY_SCHEMA,
+                    timeout_seconds=timeout,
+                )
+                raw_edits = result.get("memory_edits", [])
+                prune_ids = set(str(x) for x in result.get("prune_ids", []))
+                dream_summary = str(result.get("dream_summary", "")).strip()
 
-            state["last_replay_at"][sp] = now.isoformat(timespec="seconds")
-            write_json_atomic(state_dir / "state.json", state)
+                valid_edits: list[dict[str, str]] = []
+                diffs: list[str] = []
+                for edit in raw_edits:
+                    sec = str(edit.get("section", "")).strip()
+                    content = str(edit.get("content", "")).strip()
+                    reason = str(edit.get("reason", "")).strip()
+                    if sec not in memory_sections:
+                        print(f"  [warn] ignoring unknown section from model: {sec!r}", file=sys.stderr)
+                        continue
+                    if not content.startswith(f"## {sec}"):
+                        print(f"  [warn] ignoring edit whose content does not start with '## {sec}'", file=sys.stderr)
+                        continue
+                    old_text = memory_sections[sec]
+                    if old_text.strip() == content.strip():
+                        continue
+                    # Safety guard against accidental truncation (>35% shrinkage of a large section).
+                    if len(old_text) > 600 and len(content) < int(len(old_text) * 0.65):
+                        print(
+                            f"  [warn] safety guard blocked drastic shrinkage on section {sec!r} "
+                            f"({len(old_text)} -> {len(content)} chars)",
+                            file=sys.stderr,
+                        )
+                        continue
+                    valid_edits.append({"section": sec, "content": content})
+                    diff_lines = difflib.unified_diff(
+                        old_text.splitlines(),
+                        content.splitlines(),
+                        fromfile=f"{sp}/MEMORY.md::{sec} (before)",
+                        tofile=f"{sp}/MEMORY.md::{sec} (after)",
+                        lineterm="",
+                    )
+                    diffs.append(f"### Section: {sec}\nReason: {reason}\n\n```diff\n" + "\n".join(diff_lines) + "\n```")
 
-            log_now = local_now(display_tz)
-            log_path = logs_dir / f"{log_now.strftime('%Y-%m-%d_%H%M%S')}_{sp}.md"
-            log_body = [
-                f"# Sleep Replay Log ({sp}) — {log_now.isoformat(timespec='seconds')}",
-                "",
-                f"- Model: `{model}`",
-                f"- Input pool items: {len(pool_items)} (pruned: {len(removed)})",
-                f"- Input session records: {', '.join(r['name'] for r in recent_records) or 'none'}",
-                f"- Applied MEMORY.md section edits: {len(valid_edits)}",
-                "",
-                "## Dream Summary",
-                dream_summary or "（无摘要）",
-                "",
-                "## Diffs",
-                "\n\n".join(diffs) if diffs else "（本次无长时记忆改动）",
-                "",
-            ]
-            log_path.write_text("\n".join(log_body), encoding="utf-8")
-            os.chmod(log_path, 0o600)
-            print(f"  [log] wrote {log_path}")
-    return 0
+                print(f"  -> edits={len(valid_edits)}, prune_ids={len(prune_ids)}, summary={dream_summary}")
+
+                if args.dry_run:
+                    for d in diffs:
+                        print(d)
+                    continue
+
+                if valid_edits:
+                    update_res = run_memory_cli(
+                        root,
+                        ["update", "--space", sp, "--input=-"],
+                        input_obj={"name": "MEMORY.md", "expectedRevision": memory_rev, "edits": valid_edits},
+                    )
+                    print(f"  [updated] {sp}/MEMORY.md -> rev={str(update_res.get('revision', ''))[:12]}")
+
+                kept, removed = prune_pool_items(
+                    pool_items,
+                    now=now,
+                    max_days=max_days,
+                    max_items=max_items,
+                    explicit_prune_ids=prune_ids,
+                )
+                if removed or (pool_items and not kept):
+                    save_pool(state_dir, sp, kept)
+                    md = render_short_term_markdown(kept, space=sp, tz=display_tz)
+                    upsert_short_term_card(root, sp, md, dry_run=False)
+                    print(f"  [pruned] {sp} short-term pool: {len(pool_items)} -> {len(kept)}")
+
+                for r in recent_records:
+                    replayed_map[r["name"]] = r["revision"]
+                # Trim old watermark map to keep state.json compact.
+                if len(replayed_map) > 300:
+                    for old_key in sorted(replayed_map.keys())[:-200]:
+                        del replayed_map[old_key]
+
+                state["last_replay_at"][sp] = now.isoformat(timespec="seconds")
+                write_json_atomic(state_dir / "state.json", state)
+
+                log_now = local_now(display_tz)
+                log_path = logs_dir / f"{log_now.strftime('%Y-%m-%d_%H%M%S')}_{sp}.md"
+                log_body = [
+                    f"# Sleep Replay Log ({sp}) — {log_now.isoformat(timespec='seconds')}",
+                    "",
+                    f"- Model: `{model}`",
+                    f"- Input pool items: {len(pool_items)} (pruned: {len(removed)})",
+                    f"- Input session records: {', '.join(r['name'] for r in recent_records) or 'none'}",
+                    f"- Applied MEMORY.md section edits: {len(valid_edits)}",
+                    "",
+                    "## Dream Summary",
+                    dream_summary or "（无摘要）",
+                    "",
+                    "## Diffs",
+                    "\n\n".join(diffs) if diffs else "（本次无长时记忆改动）",
+                    "",
+                ]
+                log_path.write_text("\n".join(log_body), encoding="utf-8")
+                os.chmod(log_path, 0o600)
+                print(f"  [log] wrote {log_path}")
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                failures.append((sp, err_msg))
+                print(f"[replay] space={sp} FAILED: {err_msg}", file=sys.stderr)
+                if not args.dry_run:
+                    err_now = local_now(display_tz)
+                    err_path = logs_dir / f"{err_now.strftime('%Y-%m-%d_%H%M%S')}_{sp}_ERROR.md"
+                    err_body = [
+                        f"# Sleep Replay ERROR ({sp}) — {err_now.isoformat(timespec='seconds')}",
+                        "",
+                        f"- Model: `{model}`",
+                        f"- Error: `{err_msg}`",
+                        "",
+                    ]
+                    err_path.write_text("\n".join(err_body), encoding="utf-8")
+                    os.chmod(err_path, 0o600)
+                    print(f"  [log] wrote {err_path}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:

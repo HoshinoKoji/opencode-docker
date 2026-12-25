@@ -11,5 +11,5 @@
   "max_conversations": 6,
   "max_records": 10,
   "encode_timeout": 120,
-  "replay_timeout": 240
+  "replay_timeout": 600
 }
