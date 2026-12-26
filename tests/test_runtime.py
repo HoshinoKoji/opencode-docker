@@ -141,7 +141,7 @@ def launcher_workspace(tmp_path):
         'printf "%s\\000" "$@" >> "$ARGS_LOG"\n'
         'printf "\\000" >> "$ARGS_LOG"\n'
         'printf "%s\\n" "$BUN_VERSION" "${OPENCODE_VERSION-$OPENCODE_DEFAULT_VERSION}" "$OPENCODE_DEFAULT_CONFIG_SOURCE" > "$VERSIONS_LOG"\n'
-        'for key in BUN_VERSION UV_VERSION OPENCODE_VERSION OPENCODE_PORT OPENCODE_AGY_WEB_PORT OPENCODE_AGY_WEB OPENCODE_BIND_ADDRESS OPENCODE_IMAGE OPENCODE_CONFIG_SOURCE OPENCODE_SKILLS_SOURCE OPENCODE_AGY_SKILLS_SOURCE OPENCODE_AGY_WEB_SOURCE OPENCODE_SERVER_USERNAME OPENCODE_SERVER_PASSWORD OPENCODE_HTTP_PROXY OPENCODE_HTTPS_PROXY HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do\n'
+        'for key in BUN_VERSION UV_VERSION OPENCODE_VERSION OPENCODE_PORT OPENCODE_AGY_WEB_PORT OPENCODE_AGY_WEB OPENCODE_AGY_BRIDGE OPENCODE_AGY_BRIDGE_PORT OPENCODE_AGY_BRIDGE_HOST OPENCODE_AGY_BRIDGE_TOKEN OPENCODE_AGY_BRIDGE_SCRIPT OPENCODE_BIND_ADDRESS OPENCODE_IMAGE OPENCODE_CONFIG_SOURCE OPENCODE_SKILLS_SOURCE OPENCODE_AGY_SKILLS_SOURCE OPENCODE_AGY_WEB_SOURCE OPENCODE_SERVER_USERNAME OPENCODE_SERVER_PASSWORD OPENCODE_HTTP_PROXY OPENCODE_HTTPS_PROXY HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do\n'
         '  printf "%s=" "$key"\n'
         '  printenv "$key" || printf "<unset>\\n"\n'
         'done > "$VERSIONS_LOG.env"\n'
@@ -309,6 +309,8 @@ def test_launcher_flags_override_environment_and_keep_quoted_values(launcher_wor
     env.update(OPENCODE_PORT="1000", OPENCODE_IMAGE="old:image", OPENCODE_HTTP_PROXY="old")
     flags = [
         "--port=8090", "--port", "8091", "--agy-web-port=8092", "--no-agy-web",
+        "--agy-bridge", "--agy-bridge-port=14199", "--agy-bridge-host=127.0.0.1",
+        "--agy-bridge-token=bridge-secret", "--agy-bridge-script=/tmp/bridge.ts",
         "--bind", "127.0.0.1", "--image=new:image",
         "--config-source", "config with spaces",
         "--skills-source=skills with spaces",
@@ -330,6 +332,11 @@ def test_launcher_flags_override_environment_and_keep_quoted_values(launcher_wor
     assert settings["OPENCODE_PORT"] == "8091"
     assert settings["OPENCODE_AGY_WEB_PORT"] == "8092"
     assert settings["OPENCODE_AGY_WEB"] == "0"
+    assert settings["OPENCODE_AGY_BRIDGE"] == "1"
+    assert settings["OPENCODE_AGY_BRIDGE_PORT"] == "14199"
+    assert settings["OPENCODE_AGY_BRIDGE_HOST"] == "127.0.0.1"
+    assert settings["OPENCODE_AGY_BRIDGE_TOKEN"] == "bridge-secret"
+    assert settings["OPENCODE_AGY_BRIDGE_SCRIPT"] == "/tmp/bridge.ts"
     assert settings["OPENCODE_BIND_ADDRESS"] == "127.0.0.1"
     assert settings["OPENCODE_IMAGE"] == "new:image"
     assert settings["OPENCODE_CONFIG_SOURCE"] == "config with spaces"
@@ -889,4 +896,64 @@ def test_compose_startup_launches_agy_web_when_enabled(tmp_path, compose_name, p
     args_line, path_line = web_args_log.read_text().splitlines()
     assert args_line == f"--host 0.0.0.0 --port {port} --cwd {workdir}"
     assert path_line.startswith(f"{home}/.local/bin:")
+    assert opencode_log.read_text().strip() == "serve --hostname 0.0.0.0 --port 14096"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_compose_startup_launches_agy_bridge_when_enabled(tmp_path, enabled):
+    if shutil.which("bun") is None:
+        pytest.skip("bun is required to test agy-bridge launch")
+    script = extract_compose_start_script("compose.yaml")
+    tools, _, opencode_log = build_agy_startup_stubs(tmp_path)
+    home = tmp_path / "home"
+    data = tmp_path / "opencode-data"
+    workdir = tmp_path / "project-cwd"
+    bridge_args_log = tmp_path / "agy-bridge.args"
+    bridge_script = tmp_path / "agy-bridge-stub.js"
+    bridge_script.write_text(
+        'const fs = require("fs");\n'
+        'fs.writeFileSync(\n'
+        '  process.env.AGY_BRIDGE_ARGS_LOG,\n'
+        '  process.argv.slice(2).join(" ") + "\\n" + (process.env.AGY_BRIDGE_TOKEN || "") + "\\n" + process.env.PATH\n'
+        ');\n'
+    )
+    home.mkdir()
+    data.mkdir()
+    workdir.mkdir()
+
+    env = os.environ.copy()
+    env.pop("OPENCODE_WORKING_DIR", None)
+    env.update(
+        HOME=str(home),
+        XDG_DATA_HOME=str(data),
+        OPENCODE_INSTALL_AGY="1",
+        OPENCODE_AGY_WEB="0",
+        OPENCODE_AGY_BRIDGE="1" if enabled else "0",
+        OPENCODE_AGY_BRIDGE_HOST="0.0.0.0",
+        OPENCODE_AGY_BRIDGE_PORT="14105",
+        OPENCODE_AGY_BRIDGE_TOKEN="secret-bridge-token",
+        OPENCODE_AGY_BRIDGE_SCRIPT=str(bridge_script),
+        AGY_BRIDGE_ARGS_LOG=str(bridge_args_log),
+        PATH=f"{tools}:{env['PATH']}",
+        CURL_LOG=str(tmp_path / "curl.log"),
+        OPENCODE_LOG=str(opencode_log),
+    )
+
+    subprocess.run(
+        ["sh", "-eu", "-c", script, "opencode-start", "0.0.0.0", "14096"],
+        cwd=workdir, env=env, check=True, text=True, capture_output=True,
+    )
+    import time
+    if enabled:
+        for _ in range(30):
+            if bridge_args_log.exists() and bridge_args_log.read_text():
+                break
+            time.sleep(0.05)
+        args_line, token_line, path_line = bridge_args_log.read_text().splitlines()
+        assert args_line == "agy-bridge --host 0.0.0.0 --port 14105"
+        assert token_line == "secret-bridge-token"
+        assert path_line.startswith(f"{home}/.local/bin:")
+    else:
+        time.sleep(0.15)
+        assert not bridge_args_log.exists()
     assert opencode_log.read_text().strip() == "serve --hostname 0.0.0.0 --port 14096"

@@ -29,6 +29,11 @@ services:
       OPENCODE_AGY_WEB: "${OPENCODE_AGY_WEB:-1}"
       OPENCODE_AGY_WEB_PORT: "${OPENCODE_AGY_WEB_PORT:-14098}"
       OPENCODE_AGY_WEB_HOST: "${OPENCODE_AGY_WEB_HOST:-${OPENCODE_BIND_ADDRESS:-0.0.0.0}}"
+      OPENCODE_AGY_BRIDGE: "${OPENCODE_AGY_BRIDGE:-0}"
+      OPENCODE_AGY_BRIDGE_PORT: "${OPENCODE_AGY_BRIDGE_PORT:-14105}"
+      OPENCODE_AGY_BRIDGE_HOST: "${OPENCODE_AGY_BRIDGE_HOST:-${OPENCODE_BIND_ADDRESS:-0.0.0.0}}"
+      OPENCODE_AGY_BRIDGE_TOKEN: "${OPENCODE_AGY_BRIDGE_TOKEN:-}"
+      OPENCODE_AGY_BRIDGE_SCRIPT: "${OPENCODE_AGY_BRIDGE_SCRIPT:-/home/bun/workspace/projects/scholia-neo/src/cli.ts}"
       PATH: "${OPENCODE_HOME:-/home/bun}/.local/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
     command:
       - sh
@@ -126,6 +131,13 @@ services:
               --port "$${OPENCODE_AGY_WEB_PORT:-14098}" \
               --cwd "$${OPENCODE_WORKING_DIR:-$$(pwd)}" \
               >> "$$agy_root/agy-web.log" 2>&1 &
+          fi
+          agy_bridge_script="$${OPENCODE_AGY_BRIDGE_SCRIPT:-/home/bun/workspace/projects/scholia-neo/src/cli.ts}"
+          if [ "$${OPENCODE_AGY_BRIDGE:-0}" = "1" ] && [ -x "$$agy_bin/agy" ] && [ -f "$$agy_bridge_script" ] && command -v bun >/dev/null 2>&1; then
+            PATH="$$HOME/.local/bin:$$PATH" AGY_BRIDGE_TOKEN="$${OPENCODE_AGY_BRIDGE_TOKEN:-}" bun "$$agy_bridge_script" agy-bridge \
+              --host "$${OPENCODE_AGY_BRIDGE_HOST:-$$1}" \
+              --port "$${OPENCODE_AGY_BRIDGE_PORT:-14105}" \
+              >> "$$agy_root/agy-bridge.log" 2>&1 &
           fi
         fi
         exec opencode serve --hostname "$$1" --port "$$2"

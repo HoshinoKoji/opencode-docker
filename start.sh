@@ -24,6 +24,12 @@ ignored; repeated flags are applied in order (last wins).
   --agy-web-port PORT       Set agy-web server port (default: 14098)
   --agy-web                 Enable agy-web LAN UI (default)
   --no-agy-web              Disable agy-web LAN UI
+  --agy-bridge              Enable OpenAI-compatible agy-bridge HTTP server (default: off)
+  --no-agy-bridge           Disable agy-bridge HTTP server
+  --agy-bridge-port PORT    Set agy-bridge server port (default: 14105)
+  --agy-bridge-host ADDR    Set agy-bridge listen address (default: --bind)
+  --agy-bridge-token TOKEN  Set agy-bridge Bearer token
+  --agy-bridge-script PATH  Override agy-bridge CLI script path inside container
   --bind ADDRESS            Set listen/bind address (default: 0.0.0.0)
   --image IMAGE             Set runtime image (default: runtime:latest;
                             source builds use runtime:local)
@@ -71,6 +77,8 @@ unset \
     OPENCODE_CONFIG_SOURCE OPENCODE_DEFAULT_CONFIG_SOURCE \
     OPENCODE_SKILLS_SOURCE OPENCODE_AGY_SKILLS_SOURCE OPENCODE_AGY_WEB_SOURCE \
     OPENCODE_AGY_WEB OPENCODE_AGY_WEB_PORT OPENCODE_AGY_WEB_HOST \
+    OPENCODE_AGY_BRIDGE OPENCODE_AGY_BRIDGE_PORT OPENCODE_AGY_BRIDGE_HOST \
+    OPENCODE_AGY_BRIDGE_TOKEN OPENCODE_AGY_BRIDGE_SCRIPT \
     OPENCODE_AGY_MEMORY_SPACE OPENCODE_INSTALL_AGY OPENCODE_AGY_INSTALL_URL \
     OPENCODE_HOME OPENCODE_WORKING_DIR MEMORY_ROOT MEMORY_BACKEND \
     OPENCODE_SERVER_USERNAME OPENCODE_SERVER_PASSWORD \
@@ -91,6 +99,8 @@ while [ "$#" -gt 0 ]; do
         --no-pull) pull_policy=never; shift; continue ;;
         --agy-web) export OPENCODE_AGY_WEB=1; shift; continue ;;
         --no-agy-web) export OPENCODE_AGY_WEB=0; shift; continue ;;
+        --agy-bridge) export OPENCODE_AGY_BRIDGE=1; shift; continue ;;
+        --no-agy-bridge) export OPENCODE_AGY_BRIDGE=0; shift; continue ;;
         --disable-proxy)
             export OPENCODE_HTTP_PROXY= OPENCODE_HTTPS_PROXY=
             export HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= NO_PROXY=
@@ -99,6 +109,8 @@ while [ "$#" -gt 0 ]; do
         --proxy|--proxy=*|--http-proxy|--http-proxy=*|--https-proxy|--https-proxy=*|\
         --all-proxy|--all-proxy=*|--no-proxy|--no-proxy=*|\
         --port|--port=*|--agy-web-port|--agy-web-port=*|--bind|--bind=*|\
+        --agy-bridge-port|--agy-bridge-port=*|--agy-bridge-host|--agy-bridge-host=*|\
+        --agy-bridge-token|--agy-bridge-token=*|--agy-bridge-script|--agy-bridge-script=*|\
         --image|--image=*|--opencode-version|--opencode-version=*|\
         --bun-version|--bun-version=*|--uv-version|--uv-version=*|\
         --config-source|--config-source=*|--skills-source|--skills-source=*|\
@@ -127,6 +139,12 @@ while [ "$#" -gt 0 ]; do
                         --agy-web-port)
                             validate_port agy-web-port "$value"
                             export OPENCODE_AGY_WEB_PORT="$value" ;;
+                        --agy-bridge-port)
+                            validate_port agy-bridge-port "$value"
+                            export OPENCODE_AGY_BRIDGE_PORT="$value" ;;
+                        --agy-bridge-host) export OPENCODE_AGY_BRIDGE_HOST="$value" ;;
+                        --agy-bridge-token) export OPENCODE_AGY_BRIDGE_TOKEN="$value" ;;
+                        --agy-bridge-script) export OPENCODE_AGY_BRIDGE_SCRIPT="$value" ;;
                         --bind) export OPENCODE_BIND_ADDRESS="$value" ;;
                         --image) export OPENCODE_IMAGE="$value" ;;
                         --opencode-version)
