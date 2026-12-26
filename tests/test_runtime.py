@@ -500,6 +500,7 @@ def test_compose_startup_installs_persists_and_reuses_agy(tmp_path, compose_name
     env = os.environ.copy()
     env.update(
         HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
         XDG_DATA_HOME=str(data),
         OPENCODE_INSTALL_AGY="1",
         OPENCODE_AGY_INSTALL_URL="https://example.invalid/agy/install.sh",
@@ -755,6 +756,7 @@ def test_compose_startup_syncs_agy_memory_mcp_and_hooks(tmp_path, compose_name, 
     env.pop("OPENCODE_AGY_MEMORY_SPACE", None)
     env.update(
         HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
         XDG_DATA_HOME=str(data),
         OPENCODE_INSTALL_AGY="1",
         OPENCODE_PROFILE_INPUT=str(profile),
@@ -801,6 +803,7 @@ def test_compose_startup_continues_when_agy_download_fails(tmp_path):
     env = os.environ.copy()
     env.update(
         HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
         XDG_DATA_HOME=str(data),
         OPENCODE_INSTALL_AGY="1",
         PATH=f"{tools}:{env['PATH']}",
@@ -828,6 +831,7 @@ def test_compose_startup_skips_agy_when_disabled(tmp_path):
     env = os.environ.copy()
     env.update(
         HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
         XDG_DATA_HOME=str(data),
         OPENCODE_INSTALL_AGY="0",
         PATH=f"{tools}:{env['PATH']}",
@@ -871,6 +875,7 @@ def test_compose_startup_launches_agy_web_when_enabled(tmp_path, compose_name, p
     env.pop("OPENCODE_WORKING_DIR", None)
     env.update(
         HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
         XDG_DATA_HOME=str(data),
         OPENCODE_INSTALL_AGY="1",
         OPENCODE_AGY_WEB="1",
@@ -925,6 +930,7 @@ def test_compose_startup_launches_agy_bridge_when_enabled(tmp_path, enabled):
     env.pop("OPENCODE_WORKING_DIR", None)
     env.update(
         HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
         XDG_DATA_HOME=str(data),
         OPENCODE_INSTALL_AGY="1",
         OPENCODE_AGY_WEB="0",
@@ -957,3 +963,77 @@ def test_compose_startup_launches_agy_bridge_when_enabled(tmp_path, enabled):
         time.sleep(0.15)
         assert not bridge_args_log.exists()
     assert opencode_log.read_text().strip() == "serve --hostname 0.0.0.0 --port 14096"
+
+
+@pytest.mark.parametrize("compose_name", ["compose.runtime.yaml", "compose.yaml"])
+def test_compose_startup_persists_git_config_and_credentials(tmp_path, compose_name):
+    script = extract_compose_start_script(compose_name)
+    tools, _, opencode_log = build_agy_startup_stubs(tmp_path)
+    home = tmp_path / "home"
+    data = tmp_path / "opencode-data"
+    home.mkdir()
+    data.mkdir()
+
+    env = os.environ.copy()
+    env.update(
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
+        XDG_DATA_HOME=str(data),
+        GIT_CONFIG_GLOBAL=str(data / "opencode" / "git" / "config"),
+        OPENCODE_INSTALL_AGY="0",
+        PATH=f"{tools}:{env['PATH']}",
+        OPENCODE_LOG=str(opencode_log),
+    )
+
+    subprocess.run(
+        ["sh", "-eu", "-c", script, "opencode-start", "0.0.0.0", "14096"],
+        env=env, check=True, text=True, capture_output=True,
+    )
+
+    git_dir = data / "opencode" / "git"
+    git_xdg = home / ".config" / "git"
+    cred_file = git_dir / "credentials"
+    assert git_dir.is_dir()
+    assert (git_dir.stat().st_mode & 0o777) == 0o700
+    assert cred_file.is_file()
+    assert (cred_file.stat().st_mode & 0o777) == 0o600
+    assert git_xdg.is_symlink()
+    assert git_xdg.resolve() == git_dir.resolve()
+    if compose_name == "compose.runtime.yaml":
+        assert (
+            'GIT_CONFIG_GLOBAL: "${OPENCODE_HOME:-/home/bun}/.local/share/opencode/git/config"'
+            in (ROOT / compose_name).read_text()
+        )
+
+    subprocess.run(["git", "config", "--global", "credential.helper", "store"], env=env, check=True)
+    subprocess.run(
+        ["git", "credential", "approve"],
+        input="protocol=https\nhost=example.test\nusername=alice\npassword=token123\n\n",
+        text=True, env=env, check=True,
+    )
+    assert not (home / ".gitconfig").exists()
+    assert not (home / ".git-credentials").exists()
+    assert "helper = store" in (git_dir / "config").read_text()
+    assert "https://alice:token123@example.test" in cred_file.read_text()
+
+    # Simulate container recreation: wipe ephemeral HOME, keep opencode-data volume.
+    shutil.rmtree(home)
+    home.mkdir()
+    subprocess.run(
+        ["sh", "-eu", "-c", script, "opencode-start", "0.0.0.0", "14096"],
+        env=env, check=True, text=True, capture_output=True,
+    )
+    assert git_xdg.is_symlink()
+    assert git_xdg.resolve() == git_dir.resolve()
+    helper = subprocess.run(
+        ["git", "config", "--global", "--get", "credential.helper"],
+        env=env, check=True, text=True, capture_output=True,
+    ).stdout.strip()
+    assert helper == "store"
+    filled = subprocess.run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=example.test\n\n",
+        text=True, env=env, check=True, capture_output=True,
+    ).stdout
+    assert "username=alice" in filled
+    assert "password=token123" in filled

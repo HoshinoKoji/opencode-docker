@@ -34,6 +34,17 @@ services:
       - -eu
       - -c
       - |
+        git_dir="$${XDG_DATA_HOME:-$$HOME/.local/share}/opencode/git"
+        git_xdg="$${XDG_CONFIG_HOME:-$$HOME/.config}/git"
+        mkdir -p "$$git_dir" "$${XDG_CONFIG_HOME:-$$HOME/.config}"
+        chmod 700 "$$git_dir"
+        if [ ! -e "$$git_dir/credentials" ]; then
+          : > "$$git_dir/credentials"
+          chmod 600 "$$git_dir/credentials"
+        fi
+        if [ ! -e "$$git_xdg" ] && [ ! -L "$$git_xdg" ]; then
+          ln -s "$$git_dir" "$$git_xdg"
+        fi
         if [ "$${OPENCODE_INSTALL_AGY:-1}" = "1" ] || [ "$${OPENCODE_INSTALL_AGY:-1}" = "true" ]; then
           agy_root="$${XDG_DATA_HOME:-$$HOME/.local/share}/opencode/agy"
           agy_bin="$$agy_root/bin"
@@ -147,6 +158,7 @@ services:
       XDG_CONFIG_HOME: "${OPENCODE_HOME:-/home/bun}/.config"
       XDG_DATA_HOME: "${OPENCODE_HOME:-/home/bun}/.local/share"
       XDG_CACHE_HOME: "${OPENCODE_HOME:-/home/bun}/.cache"
+      GIT_CONFIG_GLOBAL: "${OPENCODE_HOME:-/home/bun}/.local/share/opencode/git/config"
       OPENCODE_PORT: "${OPENCODE_PORT:-4096}"
       MEMORY_ROOT: "${MEMORY_ROOT:-}"
       MEMORY_BACKEND: "${MEMORY_BACKEND:-}"
